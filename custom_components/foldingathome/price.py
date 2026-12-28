@@ -34,6 +34,11 @@ NEARLY_DONE_S = 10 * 60
 UNPUBLISHED_PAD = dt.timedelta(hours=4)
 # The same when only forecast prices (Predbat) reach that far: they can be wrong
 ESTIMATE_PAD = dt.timedelta(hours=2)
+# While the price is unchanged, don't swap between pause and finish more often
+# than this: the client's ETA wanders
+MIN_SWITCH_S = 15 * 60
+# A block already being run is kept unless another is this much cheaper (p/kWh)
+KEEP_GOING_P = 2.0
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,8 @@ class Decision:
 
     command: str
     reason: str
+    urgent: bool = False  # must not be held back
+    planned: dt.datetime | None = None  # when the chosen block starts
 
 
 def price_pence(value: Any, unit: str | None) -> float | None:
@@ -162,45 +169,98 @@ def _chunks(
     return out
 
 
-def run_now(
-    now: dt.datetime, price: float, job: Job, slots: Iterable[RateSlot], settings: PriceSettings
-) -> str | None:
-    """Reason this job has to run now, or None if it can wait (or is lost).
+def cheapest_block(
+    chunks: list[tuple[dt.datetime, float, float]], needed: float, below: float
+) -> tuple[int | None, float, float]:
+    """(start index, its cost, cost of starting with the first chunk).
 
-    Aims for the timeout (full bonus, not reassigned) and falls back to the
-    deadline (base credit). Within that window the cheapest time is used, and
-    among equal prices the latest, so a negative price has a chance to come.
+    The block is one run of consecutive usable chunks, so the unit is not
+    stopped and started. Cheap chunks (under ``below``) before it are folded
+    anyway, so they shorten it. Index None = those alone are enough. Among
+    equal costs the latest block wins, so a negative price has a chance.
+    """
+    secs, cost = [0.0], [0.0]
+    for _start, seconds, price in chunks:
+        secs.append(secs[-1] + seconds)
+        cost.append(cost[-1] + seconds * price)
+    best: tuple[int | None, float] | None = None
+    first = cheap_secs = cheap_cost = 0.0
+    end = 0
+    for i, (_start, seconds, price) in enumerate(chunks):
+        left = needed - cheap_secs
+        if left <= 0:
+            if best is None or cheap_cost <= best[1] + 1e-6:
+                best = (None, cheap_cost)
+            break
+        end = max(end, i)
+        while end < len(chunks) and secs[end + 1] - secs[i] < left - 1e-6:
+            end += 1
+        if end == len(chunks):
+            break
+        total = cheap_cost + cost[end] - cost[i] + (left - (secs[end] - secs[i])) * chunks[end][2]
+        if i == 0:
+            first = total
+        if best is None or total <= best[1] + 1e-6:
+            best = (i, total)
+        if price < below:
+            cheap_secs += seconds
+            cheap_cost += seconds * price
+    if best is None:  # only the cheap time plus nothing else fits
+        return None, cheap_cost, first
+    return best[0], best[1], first
+
+
+def run_now(
+    now: dt.datetime,
+    price: float,
+    job: Job,
+    slots: Iterable[RateSlot],
+    settings: PriceSettings,
+    running: bool = False,
+) -> tuple[str | None, dt.datetime | None]:
+    """(reason to run now or None, start of the block chosen).
+
+    Aims for the timeout (full bonus, not reassigned) within the price limit,
+    then for the deadline. A unit past its deadline is wasted, so the deadline
+    overrides the price limit.
     """
     slots = [s for s in slots if s.end > now]
+    margin = dt.timedelta(seconds=settings.margin_s)
     for label, limit in (("timeout", job.timeout), ("deadline", job.deadline)):
         if limit is None:
             continue
-        def usable(until: dt.datetime) -> list[tuple[dt.datetime, float, float]]:
-            return [
-                c
-                for c in _chunks(now, until, price, slots)
-                if settings.max_price <= 0 or c[2] <= settings.max_price
-            ]
+        caps = [settings.max_price] if settings.max_price > 0 else [0.0]
+        if label == "deadline" and settings.max_price > 0:
+            caps.append(0.0)  # 0 = any price
+        for cap in caps:
 
-        until = limit - dt.timedelta(seconds=settings.margin_s)
-        covering = [s for s in slots if s.end >= until]
-        if settings.max_price > 0 and all(s.estimated for s in covering):
-            until -= ESTIMATE_PAD if covering else UNPUBLISHED_PAD
-        chunks = usable(until)
-        if sum(c[1] for c in chunks) < job.remaining_s:
-            # Inside the safety margin but still possible: don't give up on it
-            if sum(c[1] for c in usable(limit)) >= job.remaining_s:
-                return f"last chance to meet the {label}"
-            continue
-        needed = job.remaining_s
-        for start, seconds, _cost in sorted(chunks, key=lambda c: (c[2], -c[0].timestamp())):
-            if needed <= 0:
-                break
-            if start == now:
-                return f"cheapest time left to meet the {label}"
-            needed -= seconds
-        return None
-    return None
+            def usable(until: dt.datetime) -> list[tuple[dt.datetime, float, float]]:
+                return [c for c in _chunks(now, until, price, slots) if cap <= 0 or c[2] <= cap]
+
+            until = limit - margin
+            covering = [s for s in slots if s.end >= until]
+            if settings.max_price > 0 and all(s.estimated for s in covering):
+                until -= ESTIMATE_PAD if covering else UNPUBLISHED_PAD
+            chunks = usable(until)
+            if sum(c[1] for c in chunks) < job.remaining_s:
+                # Inside the safety margin but still possible: don't give up on it
+                if sum(c[1] for c in usable(limit)) >= job.remaining_s:
+                    return f"last chance to meet the {label}", now
+                continue
+            index, best, first = cheapest_block(chunks, job.remaining_s, settings.below)
+            if index is None:
+                return None, None
+            starts_now = chunks[index][0] == now
+            keep = (
+                running
+                and slots
+                and chunks[0][0] == now
+                and first <= best + KEEP_GOING_P * job.remaining_s
+            )
+            if starts_now or keep:
+                return f"cheapest block to meet the {label}", now
+            return None, chunks[index][0]
+    return None, None
 
 
 def decide(
@@ -209,30 +269,43 @@ def decide(
     jobs: list[Job],
     slots: Iterable[RateSlot],
     settings: PriceSettings,
+    running: bool = False,
 ) -> Decision:
     """fold / finish / pause for one machine."""
     if price is None:
-        return Decision(STATE_PAUSE, "price unavailable")
+        return Decision(STATE_PAUSE, "price unavailable", urgent=True)
     shown = f"{price:.2f} p/kWh"
     if price < settings.below:
-        return Decision(STATE_FOLD, f"price {shown} is below {settings.below:g} p")
+        return Decision(STATE_FOLD, f"price {shown} is below {settings.below:g} p", urgent=True)
     if not jobs:
         return Decision(STATE_PAUSE, f"price {shown}, no work unit to finish")
     if settings.mode == PRICE_MODE_PAUSE:
-        return Decision(STATE_PAUSE, f"price {shown}, saved for the next cheap spell")
-    if settings.max_price > 0 and price > settings.max_price:
-        return Decision(STATE_PAUSE, f"price {shown} is over the {settings.max_price:g} p limit")
+        return Decision(STATE_PAUSE, f"price {shown}, saved for the next cheap spell", urgent=True)
+    slots = list(slots)
+    over = settings.max_price > 0 and price > settings.max_price
+    planned = []
+    for job in jobs:
+        reason, start = run_now(now, price, job, slots, settings, running)
+        # Over the limit only the deadline counts
+        if reason and (not over or reason.endswith("deadline")):
+            return Decision(STATE_FINISH, f"price {shown}, {reason}", urgent=True, planned=start)
+        if start and start > now:
+            planned.append(start)
+    plan = min(planned, default=None)
+    if over:
+        return Decision(
+            STATE_PAUSE,
+            f"price {shown} is over the {settings.max_price:g} p limit",
+            urgent=True,
+            planned=plan,
+        )
     if settings.mode == PRICE_MODE_FINISH:
-        return Decision(STATE_FINISH, f"price {shown}, finishing the work unit")
+        return Decision(STATE_FINISH, f"price {shown}, finishing the work unit", urgent=True)
     if all(j.remaining_s <= NEARLY_DONE_S for j in jobs):
         return Decision(STATE_FINISH, f"price {shown}, work unit nearly done")
-    slots = list(slots)
-    for job in jobs:
-        if reason := run_now(now, price, job, slots, settings):
-            return Decision(STATE_FINISH, f"price {shown}, {reason}")
     if all(j.deadline and now + dt.timedelta(seconds=j.remaining_s) > j.deadline for j in jobs):
         return Decision(STATE_PAUSE, f"price {shown}, work unit can no longer make its deadline")
-    return Decision(STATE_PAUSE, f"price {shown}, paused with progress saved")
+    return Decision(STATE_PAUSE, f"price {shown}, paused with progress saved", planned=plan)
 
 
 class PriceController:
@@ -244,6 +317,20 @@ class PriceController:
         self.price: float | None = None
         self.committed: float | None = None  # price a finish was started at
         self.upload_since: float | None = None
+        self.sent_at: float | None = None  # when the last command went out
+        self.sent_price: float | None = None
+        self.planned: dt.datetime | None = None
+
+    def holds(self, decision: Decision, price: float | None, clock: float) -> bool:
+        """True to sit on a pause/finish swap that only a wobbling ETA caused."""
+        swap = {self.command, decision.command} == {STATE_PAUSE, STATE_FINISH}
+        return (
+            swap
+            and not decision.urgent
+            and price == self.sent_price
+            and self.sent_at is not None
+            and clock - self.sent_at < MIN_SWITCH_S
+        )
 
     def update(self, decision: Decision, price: float | None, mode: str, max_price: float) -> Decision:
         """Keep a started finish going unless it gets more expensive.
@@ -266,6 +353,7 @@ class PriceController:
             self.committed = price
         self.price = price
         self.reason = decision.reason
+        self.planned = decision.planned
         return decision
 
 

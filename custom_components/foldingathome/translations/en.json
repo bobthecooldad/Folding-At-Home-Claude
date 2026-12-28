@@ -43,7 +43,7 @@
         "menu_options": {
           "identity": "User, team and passkey (whole account)",
           "solar_machine": "Solar control (per machine)",
-          "price_machine": "Electricity price control (per machine)"
+          "price": "Electricity price control"
         }
       },
       "identity": {
@@ -93,30 +93,25 @@
           "solar_priority": "With several machines on solar control: lower-priority machines start only after all higher-priority ones are folding, and stop first when the sun fades. Machines with the same number work independently."
         }
       },
-      "price_machine": {
-        "title": "Electricity price control",
-        "description": "Choose the machine to configure.",
-        "data": {
-          "machine": "Machine"
-        }
-      },
       "price": {
         "title": "Electricity price control",
-        "description": "Machine: **{machine}**\n\nFold while electricity is negative (or below your level). After that, pause or finish the work unit according to its timeout and the price.",
+        "description": "Fold while electricity is negative (or below your level). After that, pause or finish the work unit according to its timeout, deadline and the price.",
         "data": {
           "price_enabled": "Enable price control",
           "price_entity": "Current price sensor",
           "price_forecast_entities": "Upcoming rates (optional)",
           "price_below_p": "Fold while the price is below",
           "price_mode": "When the price is no longer below that",
-          "price_max_p": "Never finish a work unit above (0 = no limit)",
+          "price_max_p": "Price limit for finishing (0 = no limit)",
           "price_margin_min": "Safety margin before the timeout",
-          "all_machines": "Apply to all machines"
+          "all_machines": "Same settings on all computers",
+          "machines": "Only these computers (when the above is off)"
         },
         "data_description": {
           "price_entity": "Octopus Energy: the electricity \"current rate\" sensor. Other sensors must be in GBP/kWh or p/kWh.",
           "price_forecast_entities": "Octopus Energy: the \"current day rates\" and \"next day rates\" events. Predbat: the predbat.rates entity, for estimates of the whole of tomorrow. You can pick both.",
-          "price_below_p": "0 means only negative prices."
+          "price_below_p": "0 means only negative prices.",
+          "price_max_p": "Only the deadline overrides this limit, so work is not thrown away."
         }
       }
     },
@@ -132,7 +127,8 @@
       "surplus_required": "Choose a surplus sensor to enable solar control.",
       "stop_above_start": "The stop threshold must be lower than the start threshold.",
       "stop_soc_above_min": "The battery stop level can't be above the start level.",
-      "price_required": "Choose a price sensor to enable price control."
+      "price_required": "Choose a price sensor to enable price control.",
+      "machines_required": "Choose at least one computer, or turn on the same settings on all."
     },
     "abort": {
       "no_machines": "No machines are linked to this account yet."
@@ -386,6 +382,9 @@
       },
       "price_control": {
         "name": "Price control"
+      },
+      "price_all": {
+        "name": "Same price settings on all computers"
       }
     },
     "text": {

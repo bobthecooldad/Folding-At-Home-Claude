@@ -84,6 +84,7 @@ _LOGGER = logging.getLogger(__name__)
 CONF_CLEAR_PASSKEY = "clear_passkey"
 CONF_MACHINE = "machine"
 CONF_ALL_MACHINES = "all_machines"
+CONF_SELECTED = "machines"
 ACCOUNT_CACHE_KEYS = ("pubkey", "node", "machines", "user", "team", "passkey", "cause", "avatar", "config", "id")
 
 
@@ -216,7 +217,7 @@ class FahOptionsFlow(OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Menu."""
-        return self.async_show_menu(step_id="init", menu_options=["identity", "solar_machine", "price_machine"])
+        return self.async_show_menu(step_id="init", menu_options=["identity", "solar_machine", "price"])
 
     async def async_step_identity(
         self, user_input: dict[str, Any] | None = None
@@ -353,50 +354,34 @@ class FahOptionsFlow(OptionsFlow):
             description_placeholders={"machine": coordinator.machine_name(self._machine)},
         )
 
-    def _machine_form(self, step_id: str) -> ConfigFlowResult:
-        coordinator = self.config_entry.runtime_data
-        options = [
-            SelectOptionDict(value=mid, label=coordinator.machine_name(mid))
-            for mid in coordinator.contexts
-        ]
-        if not options:
-            return self.async_abort(reason="no_machines")
-        return self.async_show_form(
-            step_id=step_id,
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_MACHINE, default=options[0]["value"]): SelectSelector(
-                        SelectSelectorConfig(options=options, mode=SelectSelectorMode.LIST)
-                    )
-                }
-            ),
-        )
-
-    async def async_step_price_machine(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Pick the machine for price control."""
-        if user_input is not None:
-            self._machine = user_input[CONF_MACHINE]
-            return await self.async_step_price()
-        return self._machine_form("price_machine")
-
     async def async_step_price(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Negative / cheap price control."""
         coordinator = self.config_entry.runtime_data
-        assert self._machine is not None
-        opts = coordinator.machine_options(self._machine)
+        machines = list(coordinator.contexts)
+        if not machines:
+            return self.async_abort(reason="no_machines")
+        own = {mid: coordinator.machine_options(mid) for mid in machines}
+        chosen = [mid for mid in machines if own[mid][CONF_PRICE_ENABLED]]
+        opts = dict(own[(chosen or machines)[0]])
+        opts[CONF_ALL_MACHINES] = coordinator.price_all
+        opts[CONF_SELECTED] = chosen
         errors: dict[str, str] = {}
         if user_input is not None:
             if user_input.get(CONF_PRICE_ENABLED) and not user_input.get(CONF_PRICE_ENTITY):
                 errors[CONF_PRICE_ENTITY] = "price_required"
+            elif (
+                user_input.get(CONF_PRICE_ENABLED)
+                and not user_input.get(CONF_ALL_MACHINES, True)
+                and not user_input.get(CONF_SELECTED)
+            ):
+                errors[CONF_SELECTED] = "machines_required"
             else:
                 values = dict(user_input)
-                every = values.pop(CONF_ALL_MACHINES, False)
+                every = values.pop(CONF_ALL_MACHINES, True)
+                selected = values.pop(CONF_SELECTED, [])
                 values.setdefault(CONF_PRICE_ENTITY, "")
                 values.setdefault(CONF_PRICE_FORECAST, [])
-                for mid in list(coordinator.contexts) if every else [self._machine]:
-                    coordinator.async_update_machine_options(mid, values)
+                coordinator.async_save_price(values, every, selected)
                 return self.async_create_entry(data=dict(self.config_entry.options))
             opts.update(user_input)
 
@@ -413,6 +398,17 @@ class FahOptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Required(CONF_PRICE_ENABLED, default=opts[CONF_PRICE_ENABLED]): BooleanSelector(),
+                vol.Required(CONF_ALL_MACHINES, default=opts[CONF_ALL_MACHINES]): BooleanSelector(),
+                vol.Optional(CONF_SELECTED, description=sv(CONF_SELECTED)): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[
+                            SelectOptionDict(value=mid, label=coordinator.machine_name(mid))
+                            for mid in machines
+                        ],
+                        multiple=True,
+                        mode=SelectSelectorMode.LIST,
+                    )
+                ),
                 vol.Optional(CONF_PRICE_ENTITY, description=sv(CONF_PRICE_ENTITY)): EntitySelector(
                     EntitySelectorConfig(domain=["sensor", "input_number", "predbat"])
                 ),
@@ -427,12 +423,10 @@ class FahOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(CONF_PRICE_MAX, default=opts[CONF_PRICE_MAX]): pence(0, 200),
                 vol.Required(CONF_PRICE_MARGIN, default=opts[CONF_PRICE_MARGIN]): _minutes(),
-                vol.Optional(CONF_ALL_MACHINES, default=False): BooleanSelector(),
             }
         )
         return self.async_show_form(
             step_id="price",
             data_schema=schema,
             errors=errors,
-            description_placeholders={"machine": coordinator.machine_name(self._machine)},
         )

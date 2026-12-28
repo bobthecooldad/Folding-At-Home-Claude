@@ -45,11 +45,11 @@ Edit a dashboard, choose **Add card** and search for **Folding@home**. If it isn
 ### 5. Negative price control (optional)
 
 1. Install an integration that gives the current electricity price. For Octopus that is [HomeAssistant-OctopusEnergy](https://github.com/BottlecapDave/HomeAssistant-OctopusEnergy) (also in HACS).
-2. Open *Settings → Devices & services → Folding@home → Configure → Electricity price control* and pick a computer.
+2. Open *Settings → Devices & services → Folding@home → Configure → Electricity price control*.
 3. Turn on **Enable price control**.
 4. **Current price sensor:** pick your own. With Octopus it looks like `sensor.octopus_energy_electricity_<serial>_<mpan>_current_rate`. Use the import meter, not the export one.
 5. **Upcoming rates** (recommended): pick `event.octopus_energy_electricity_<serial>_<mpan>_current_day_rates` and `…_next_day_rates`. If you use [Predbat](https://github.com/springfall2008/batpred), also pick `predbat.rates`: it estimates tomorrow before the prices are published.
-6. Tick **Apply to all machines** if you want the same on every computer, then submit.
+6. Leave **Same settings on all computers** on, or turn it off and tick only the computers you want. Then submit.
 
 The **Negative price** box on the card then shows the live price and what each computer is doing, and lets you turn it on or off. [Details and settings](#negative-price-control).
 
@@ -135,7 +135,7 @@ Without a battery, use PV power minus house load, or a forecast sensor minus loa
 
 ## Negative price control
 
-*Configure → Electricity price control*, pick a machine (tick **Apply to all machines** to set them all at once). Then turn it on or off from the **Negative price** box on the dashboard card.
+*Configure → Electricity price control*. By default one set of settings covers every computer, including ones you add later. The **Same price settings on all** toggle at the top of the card switches to separate settings per computer, set from each **Negative price** box.
 
 | Setting | Meaning |
 |---|---|
@@ -143,10 +143,10 @@ Without a battery, use PV power minus house load, or a forecast sensor minus loa
 | Upcoming rates (optional) | the `event.…_current_day_rates` and `event.…_next_day_rates` entities, and/or `predbat.rates` (a published rate wins over a Predbat estimate) |
 | Fold while below | p/kWh, default 0 = only negative prices |
 | When the price rises | **Smart** (default), **Cheapest** (always pause) or **Finish** the current work unit |
-| Never finish above | default 30 p/kWh, 0 = no limit |
+| Price limit for finishing | default 30 p/kWh, 0 = no limit. Only the deadline overrides it |
 | Safety margin | default 30 min before the timeout or deadline |
 
-While the price is below your level the machine folds. Once it is not, **Smart** pauses the work unit, which keeps its progress, and takes no new work. It finishes the unit only when that is needed to make its **timeout** (after which F@h gives it to someone else and the bonus is lost), and picks the cheapest time left to do it. If the timeout can't be met it aims for the deadline. When a price limit is set it keeps spare time in case of an unseen peak: about 2 hours if only Predbat estimates reach the timeout, about 4 hours if no upcoming prices do. Adding the upcoming rates gives noticeably cheaper results. A unit with under 10 minutes left is just finished.
+While the price is below your level the machine folds. Once it is not, **Smart** pauses the work unit, which keeps its progress, and takes no new work. It finishes the unit only when that is needed to make its **timeout** (after which F@h gives it to someone else and the bonus is lost), and picks the cheapest single block of time in the upcoming prices to do it, so the unit isn't stopped and started. Any negative half hours before that block are used too. The card shows when the block is planned to start, and the plan is recalculated as the ETA and prices change. If the timeout can't be met it aims for the deadline, and a unit is run at any price rather than let it pass the deadline and be wasted (except in **Cheapest** mode). The ETA is re-checked continuously, but while the price is unchanged it won't swap between pause and finish more than once in 15 minutes. When a price limit is set it keeps spare time in case of an unseen peak: about 2 hours if only Predbat estimates reach the timeout, about 4 hours if no upcoming prices do. Adding the upcoming rates gives noticeably cheaper results. A unit with under 10 minutes left is just finished.
 
 Notes: a pause takes the machine back to the unit's last checkpoint when it resumes. The ETA is remembered from when the unit was last running; if it was never seen running, 6 hours for a whole unit is assumed. If the price sensor becomes unavailable the machine pauses. A manual Fold or Pause holds until the next price decision. Price control applies to the whole machine, so it also resumes a resource group you had paused. Pausing costs some of the quick-return bonus even when the timeout is met. A pause is held back for up to 15 minutes while finished work is uploading. A price whose `end` time is over an hour old counts as unavailable. Turning price control off leaves the machine as it is. With solar control also on, solar keeps the machine folding while there is surplus, and a negative price keeps it folding when the sun fades.
 

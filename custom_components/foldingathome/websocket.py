@@ -40,6 +40,7 @@ ACCOUNT_KEYS = {
     "sensor": ["node", "machines_online", "total_ppd", "identity", "score", "rank", "team_score", "wus_24h"],
     "binary_sensor": ["node_connected"],
     "button": ["button_fold_all", "button_pause_all", "button_finish_all", "button_refresh"],
+    "switch": ["price_all"],
 }
 SLOT_KEYS = ["status", "progress", "ppd", "eta", "project"]
 

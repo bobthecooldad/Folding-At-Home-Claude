@@ -312,7 +312,7 @@ class FoldingAtHomeCard extends HTMLElement {
       const s = this._st(id);
       if (!s) return id + "=?";
       const a = s.attributes;
-      return `${id}=${s.state}|${a.surplus_w ?? ""}|${a.transition_in_s ?? ""}|${a.price_p_per_kwh ?? ""}|${a.reason ?? ""}|${a.max ?? ""}`;
+      return `${id}=${s.state}|${a.surplus_w ?? ""}|${a.transition_in_s ?? ""}|${a.price_p_per_kwh ?? ""}|${a.reason ?? ""}|${a.planned_start ?? ""}|${a.max ?? ""}`;
     });
     return JSON.stringify([this._error, this._layout ? this._layout.length : -1, [...this._expanded], parts,
       (this._layout || []).map((a) => a.projects.length), this._currentView, this._topicFilter,
@@ -431,6 +431,7 @@ class FoldingAtHomeCard extends HTMLElement {
           ${a.score ? `<span class="chip" data-action="more" data-entity="${esc(a.score)}">Score ${fmtNumber(this._val(a.score))}</span>` : ""}
         </div>
         <div class="allbtns">
+          ${this._toggle(a.price_all, "Same price settings on all")}
           ${a.button_fold_all ? `<button class="btn green" data-action="press" data-entity="${esc(a.button_fold_all)}">Fold all</button>` : ""}
           ${a.button_finish_all ? `<button class="btn orange" data-action="press" data-entity="${esc(a.button_finish_all)}">Finish all</button>` : ""}
           ${a.button_pause_all ? `<button class="btn red" data-action="press" data-entity="${esc(a.button_pause_all)}">Pause all</button>` : ""}
@@ -551,16 +552,21 @@ class FoldingAtHomeCard extends HTMLElement {
     const priceState = this._val(e.price_status);
     const pence = this._attr(e.price_status, "price_p_per_kwh");
     const reason = this._attr(e.price_status, "reason");
+    const planned = new Date(this._attr(e.price_status, "planned_start") || NaN);
+    const plan = priceState === "paused" && !isNaN(planned)
+      ? "Planned to finish from " + planned.toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })
+      : "";
     const modeSel = e.price_mode ? this._st(e.price_mode) : null;
     const price = `<section class="box price">
         <div class="row head">
-          <span class="boxtitle grow">Negative price</span>${this._toggle(e.price_control, priceOn ? "On" : "Off")}
+          <span class="boxtitle grow">Negative price${this._val(acc.account && acc.account.price_all) === "on" ? ' <span class="muted small">· all computers</span>' : ""}</span>${this._toggle(e.price_control, priceOn ? "On" : "Off")}
         </div>
         <div class="row sub" data-action="more" data-entity="${esc(e.price_status || "")}">
           <span>${esc(PRICE_STATUS[priceState] || priceState || "–")}</span>
           <span>${pence != null ? esc(Number(pence).toFixed(2)) + " p/kWh" : ""}</span>
         </div>
         ${priceOn && reason ? `<div class="muted small">${esc(reason)}</div>` : ""}
+        ${priceOn && plan ? `<div class="muted small">${esc(plan)}</div>` : ""}
         ${priceState === "no_sensor" ? `<div class="muted small">Choose the price sensor under the integration's Configure → Electricity price control.</div>` : ""}
         ${priceOn ? `<div class="opts grid2">
           ${modeSel ? `<label class="num"><span>When price rises</span><select data-action="select" data-entity="${esc(e.price_mode)}">

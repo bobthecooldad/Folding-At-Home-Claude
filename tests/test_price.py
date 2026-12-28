@@ -64,9 +64,28 @@ def test_inside_the_margin_still_runs():
     assert decide(NOW, 20, [_job(2, timeout_h=2.2)], [], _cfg()).command == "finish"
 
 
-def test_price_limit_wins_over_timeout():
-    assert decide(NOW, 35, [_job(2, timeout_h=2.5, deadline_h=2.5)], [], _cfg()).command == "pause"
-    assert decide(NOW, 35, [_job(2, 2.5, 2.5)], [], _cfg(max_price=0)).command == "finish"
+def test_price_limit_wins_over_timeout_but_not_deadline():
+    # missing only the timeout: respect the limit
+    assert decide(NOW, 35, [_job(2, timeout_h=2.5, deadline_h=40)], [], _cfg()).command == "pause"
+    assert decide(NOW, 35, [_job(2, 2.5, 40)], [], _cfg(max_price=0)).command == "finish"
+    # past the deadline the work is wasted: run whatever it costs
+    for mode in ("smart", "finish"):
+        d = decide(NOW, 35, [_job(2, 2.5, 2.5)], [], _cfg(mode=mode))
+        assert d.command == "finish" and "deadline" in d.reason
+    assert decide(NOW, 35, [_job(2, 2.5, 2.5)], [], _cfg(mode="pause")).command == "pause"
+    # already hopeless: don't burn expensive power on it
+    assert decide(NOW, 35, [_job(5, 1, 2)], [], _cfg()).command == "pause"
+
+
+def test_wobbling_eta_does_not_spam_commands():
+    c = PriceController()
+    c.command, c.sent_price, c.sent_at = "pause", 20, 1000
+    nearly = decide(NOW, 20, [_job(0.1)], [], _cfg())
+    assert nearly.command == "finish"
+    assert c.holds(nearly, 20, 1000 + 60)
+    assert not c.holds(nearly, 20, 1000 + 16 * 60)
+    assert not c.holds(nearly, 21, 1000 + 60)  # the price moved
+    assert not c.holds(decide(NOW, -1, [], [], _cfg()), -1, 1000 + 60)
 
 
 def test_uses_the_cheapest_published_time():
@@ -133,17 +152,19 @@ async def test_price_control_end_to_end(hass: HomeAssistant, cloud: MockCloud) -
     await _wait(lambda: rig1.sessions and rig2.sessions)
     await hass.async_block_till_done()
 
-    # options flow, applied to every machine
+    # options flow: one setting for every machine is the default
     flow = hass.config_entries.options
     result = await flow.async_init(entry.entry_id)
-    result = await flow.async_configure(result["flow_id"], {"next_step_id": "price_machine"})
-    result = await flow.async_configure(result["flow_id"], {"machine": rig1.id})
+    result = await flow.async_configure(result["flow_id"], {"next_step_id": "price"})
     assert result["step_id"] == "price"
     result = await flow.async_configure(result["flow_id"], {"price_enabled": True})
     assert result["errors"] == {"price_entity": "price_required"}
     result = await flow.async_configure(
-        result["flow_id"],
-        {"price_enabled": True, "price_entity": "sensor.rate", "all_machines": True},
+        result["flow_id"], {"price_enabled": True, "price_entity": "sensor.rate", "all_machines": False}
+    )
+    assert result["errors"] == {"machines": "machines_required"}
+    result = await flow.async_configure(
+        result["flow_id"], {"price_enabled": True, "price_entity": "sensor.rate", "all_machines": True}
     )
     assert result["type"] == "create_entry"
     await hass.async_block_till_done()
@@ -171,11 +192,33 @@ async def test_price_control_end_to_end(hass: HomeAssistant, cloud: MockCloud) -
     # the real client's "finish" leaves a paused machine paused: it must resume
     assert rig1.state["groups"][""]["config"]["paused"] is False
 
-    await hass.services.async_call(
-        "switch", "turn_off", {"entity_id": _eid(hass, "switch", f"{rig2.id}_price_control")}, blocking=True
-    )
-    await hass.async_block_till_done()
+    coord = entry.runtime_data
+
+    async def switch(unique_id: str, on: bool) -> None:
+        await hass.services.async_call(
+            "switch",
+            "turn_on" if on else "turn_off",
+            {"entity_id": _eid(hass, "switch", unique_id)},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+
+    def enabled() -> list[bool]:
+        return [coord.machine_options(m.id)["price_enabled"] for m in (rig1, rig2)]
+
+    # shared: one machine's switch is everyone's
+    await switch(f"{rig2.id}_price_control", False)
+    assert enabled() == [False, False]
+    await switch(f"{rig2.id}_price_control", True)
+    assert enabled() == [True, True]
+    # separate: each machine keeps what it had, then differs
+    await switch(f"{coord.account_id}_price_all", False)
+    assert enabled() == [True, True]
+    await switch(f"{rig2.id}_price_control", False)
+    assert enabled() == [True, False]
     assert hass.states.get(status).state == "disabled"
+    await switch(f"{coord.account_id}_price_all", True)
+    assert enabled() == [True, True]
 
 
 async def test_upload_is_not_cut_off_and_stale_price_ignored(
@@ -191,6 +234,7 @@ async def test_upload_is_not_cut_off_and_stale_price_ignored(
     await _wait(lambda: rig1.sessions and rig2.sessions)
     await hass.async_block_till_done()
     coord = entry.runtime_data
+    coord.async_set_price_all(False)
     coord.async_update_machine_options(rig1.id, {"price_enabled": True, "price_entity": "sensor.rate"})
     coord.async_update_machine_options(rig2.id, {"price_enabled": True, "price_entity": "sensor.old"})
     await hass.async_block_till_done()
@@ -218,3 +262,18 @@ def test_predbat_forecast():
     # only estimates reach the timeout: 2 h spare, not 4
     assert decide(NOW, 20, [_job(2, timeout_h=5)], slots, _cfg()).command == "pause"
     assert decide(NOW, 20, [_job(2, timeout_h=4)], slots, _cfg()).command == "finish"
+
+
+def test_finishes_in_the_cheapest_single_block():
+    # two cheap but separate half hours lose to one cheap continuous hour
+    slots = [
+        _slot(0, 1, 20), _slot(1, 1.5, 1), _slot(1.5, 2, 30), _slot(2, 2.5, 1),
+        _slot(2.5, 5, 30), _slot(5, 6, 4), _slot(6, 12, 30),
+    ]
+    d = decide(NOW, 20, [_job(1, timeout_h=10)], slots, _cfg())
+    assert d.command == "pause" and d.planned == NOW + 5 * H
+    assert decide(NOW + 5 * H, 4, [_job(1, timeout_h=10)], slots, _cfg()).command == "finish"
+    # part way through, a slightly cheaper block later doesn't stop it
+    later = [_slot(0, 1, 5), _slot(1, 3, 20), _slot(3, 4, 4), _slot(4, 12, 20)]
+    assert decide(NOW, 5, [_job(1, 10)], later, _cfg()).command == "pause"
+    assert decide(NOW, 5, [_job(1, 10)], later, _cfg(), running=True).command == "finish"

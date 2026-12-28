@@ -134,6 +134,9 @@ CONF_PRICE_MAX: Final = "price_max_p"
 CONF_PRICE_MODE: Final = "price_mode"
 CONF_PRICE_MARGIN: Final = "price_margin_min"
 
+CONF_PRICE_ALL: Final = "price_all"  # options: one price setting for every machine
+CONF_PRICE_SHARED: Final = "price_shared"
+
 PRICE_MODE_SMART: Final = "smart"
 PRICE_MODE_PAUSE: Final = "pause"
 PRICE_MODE_FINISH: Final = "finish"
@@ -146,6 +149,8 @@ PRICE_DEFAULTS: Final = {
     CONF_PRICE_MODE: PRICE_MODE_SMART,
     CONF_PRICE_MARGIN: 30,  # minutes of safety before a timeout / deadline
 }
+
+PRICE_KEYS: Final = [CONF_PRICE_ENTITY, CONF_PRICE_FORECAST, *PRICE_DEFAULTS]
 
 # Price controller status values
 PRICE_DISABLED: Final = "disabled"

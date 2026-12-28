@@ -37,6 +37,7 @@ from .const import (
     CONF_ACCOUNT,
     CONF_EMAIL,
     CONF_MACHINES,
+    CONF_PRICE_ALL,
     CONF_PRICE_BELOW,
     CONF_PRICE_ENABLED,
     CONF_PRICE_ENTITY,
@@ -44,6 +45,7 @@ from .const import (
     CONF_PRICE_MARGIN,
     CONF_PRICE_MAX,
     CONF_PRICE_MODE,
+    CONF_PRICE_SHARED,
     CONF_PRIVATE_KEY,
     CONF_SID,
     CONF_SOLAR_ENABLED,
@@ -58,6 +60,7 @@ from .const import (
     PRICE_DISABLED,
     PRICE_FINISHING,
     PRICE_FOLDING,
+    PRICE_KEYS,
     PRICE_NO_SENSOR,
     PRICE_PAUSED,
     PRICE_SOLAR,
@@ -750,23 +753,82 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         self.async_update_listeners()
 
     # ---------------------------------------------------------------- solar
+    @property
+    def price_all(self) -> bool:
+        """One price setting for every machine (the default)."""
+        return bool(self.config_entry.options.get(CONF_PRICE_ALL, True))
+
     def machine_options(self, machine_id: str) -> dict[str, Any]:
         """Solar and price options of one machine merged with defaults."""
-        per = (self.config_entry.options.get(CONF_MACHINES) or {}).get(machine_id) or {}
+        options = self.config_entry.options
+        per = (options.get(CONF_MACHINES) or {}).get(machine_id) or {}
+        if self.price_all:
+            per = {k: v for k, v in per.items() if k not in PRICE_KEYS}
+            per.update(options.get(CONF_PRICE_SHARED) or {})
         return {**SOLAR_DEFAULTS, **PRICE_DEFAULTS, **per}
 
     @callback
     def async_update_machine_options(self, machine_id: str, values: dict[str, Any]) -> None:
-        """Save options of one machine (no reload)."""
+        """Save options of one machine (no reload).
+
+        With shared price settings, price changes apply to every machine.
+        """
         options = dict(self.config_entry.options)
         machines = dict(options.get(CONF_MACHINES) or {})
         per = dict(machines.get(machine_id) or {})
+        if self.price_all:
+            shared = {k: v for k, v in values.items() if k in PRICE_KEYS}
+            if shared:
+                options[CONF_PRICE_SHARED] = {**(options.get(CONF_PRICE_SHARED) or {}), **shared}
+                values = {k: v for k, v in values.items() if k not in shared}
         per.update(values)
         for key in (CONF_SOLAR_SURPLUS_ENTITY, CONF_SOLAR_SOC_ENTITY, CONF_SOLAR_IMPORT_ENTITY, CONF_PRICE_ENTITY, CONF_PRICE_FORECAST):
             if key in per and not per[key]:
                 per.pop(key)
         machines[machine_id] = per
         options[CONF_MACHINES] = machines
+        self.hass.config_entries.async_update_entry(self.config_entry, options=options)
+
+    @callback
+    def async_save_price(
+        self, values: dict[str, Any], every: bool, selected: list[str] | None = None
+    ) -> None:
+        """Save price settings for every machine, or only for ``selected``."""
+        options = dict(self.config_entry.options)
+        options[CONF_PRICE_ALL] = every
+        if every:
+            options[CONF_PRICE_SHARED] = dict(values)
+        else:
+            machines = dict(options.get(CONF_MACHINES) or {})
+            for mid in self.contexts:
+                per = {**(machines.get(mid) or {}), **values}
+                if mid not in (selected or []):
+                    per[CONF_PRICE_ENABLED] = False
+                machines[mid] = per
+            options[CONF_MACHINES] = machines
+        self.hass.config_entries.async_update_entry(self.config_entry, options=options)
+
+    @callback
+    def async_set_price_all(self, every: bool) -> None:
+        """Switch between shared and per machine price settings."""
+        if every == self.price_all:
+            return
+        options = dict(self.config_entry.options)
+        shared = dict(options.get(CONF_PRICE_SHARED) or {})
+        machines = dict(options.get(CONF_MACHINES) or {})
+        if every:
+            # Share the settings of a machine that has price control on
+            own = [self.machine_options(mid) for mid in self.contexts]
+            own.sort(key=lambda o: (not o[CONF_PRICE_ENABLED], not o.get(CONF_PRICE_ENTITY)))
+            if own and own[0].get(CONF_PRICE_ENTITY):
+                shared = {k: own[0][k] for k in PRICE_KEYS if k in own[0]}
+                options[CONF_PRICE_SHARED] = shared
+        else:
+            # Everyone starts from what they had while shared
+            for mid in self.contexts:
+                machines[mid] = {**(machines.get(mid) or {}), **shared}
+            options[CONF_MACHINES] = machines
+        options[CONF_PRICE_ALL] = every
         self.hass.config_entries.async_update_entry(self.config_entry, options=options)
 
     @callback
@@ -976,6 +1038,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
                 continue
             if ctx.price is None:
                 ctx.price = PriceController()
+            ctx.price.sent_at = None  # settings changed: act on them at once
             entities = [opts[CONF_PRICE_ENTITY], *(opts.get(CONF_PRICE_FORECAST) or [])]
 
             @callback
@@ -1064,7 +1127,14 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             margin_s=float(opts[CONF_PRICE_MARGIN]) * 60,
         )
         decision = controller.update(
-            decide(dt.datetime.now(dt.UTC), price, self._price_jobs(view), slots, settings),
+            decide(
+                dt.datetime.now(dt.UTC),
+                price,
+                self._price_jobs(view),
+                slots,
+                settings,
+                running=controller.command == STATE_FINISH,
+            ),
             price,
             settings.mode,
             settings.max_price,
@@ -1073,7 +1143,9 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         if solar_on and decision.command != STATE_FOLD:
             # Spare solar power costs nothing: solar control keeps the machine
             controller.command = None
-        elif decision.command != controller.command:
+        elif decision.command != controller.command and not controller.holds(
+            decision, price, monotonic()
+        ):
             if decision.command != STATE_PAUSE or not self._upload_pending(controller, view):
                 await self._async_price_act(ctx, controller, decision, view.status)
         self.async_update_listeners()
@@ -1107,6 +1179,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
                 _LOGGER.warning("Price control could not reach %s: %s", name, err)
                 return  # retried on the next tick
         controller.command = command
+        controller.sent_at, controller.sent_price = monotonic(), controller.price
         _LOGGER.info("Price control %s: %s (%s)", name, command, decision.reason)
         ctx.price_last_action = f"{command}: {decision.reason}"
         ctx.price_last_action_time = dt.datetime.now(dt.UTC)
@@ -1149,6 +1222,9 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
                 None if ctx.price is None or ctx.price.price is None else round(ctx.price.price, 3)
             ),
             "reason": ctx.price.reason if ctx.price else None,
+            "planned_start": (
+                ctx.price.planned.isoformat() if ctx.price and ctx.price.planned else None
+            ),
             "fold_below_p": opts[CONF_PRICE_BELOW],
             "max_price_p": opts[CONF_PRICE_MAX],
             "mode": opts[CONF_PRICE_MODE],

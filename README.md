@@ -6,6 +6,7 @@ A custom integration that controls your **Folding@home v8 machines through your 
 
 * **Control:** Fold / Pause / Finish per machine or for all machines, turn individual GPUs on/off, CPUs per resource group, and the idle/battery/keep-awake/beta switches.
 * **Account settings:** user name, team, cause and passkey for the whole account (the same as the web app's Account settings).
+* **Negative price control per machine:** folds while electricity is negative (e.g. Octopus), then pauses or finishes the work unit according to its ETA, timeout and the price.
 * **Sensors:** status, points per day (PPD), running work units (WUs) and CPUs in use per machine. Each CPU and GPU slot gets progress, PPD, ETA, project and status. The account gets total PPD, machines online, donor score, WUs, rank and team score.
 * **Project tracking:** every finished WU is recorded per machine and project (count, credited, failed, base credit), with the project's cause, institution and manager. This survives the client's own 500-WU history limit. A `foldingathome_wu_completed` event fires for each WU.
 * **Impact statistics:** work units per research topic (Cancer research, Alzheimer's research, Plants & crops, …) over any time window, as sensors with long-term statistics and on the dashboard.
@@ -103,6 +104,25 @@ Without a battery, use PV power minus house load, or a forecast sensor minus loa
 
 **Several machines:** give each machine a [priority](#solar-priority) rather than juggling thresholds. Each machine's own draw lowers the surplus once it starts, so keep the gap between start and stop larger than the biggest machine's draw.
 
+## Negative price control
+
+*Configure → Electricity price control*, pick a machine (tick **Apply to all machines** to set them all at once). Then turn it on or off from the **Negative price** box on the dashboard card.
+
+| Setting | Meaning |
+|---|---|
+| Current price sensor | Octopus Energy: `sensor.octopus_energy_electricity_…_current_rate` (the [HomeAssistant-OctopusEnergy](https://github.com/BottlecapDave/HomeAssistant-OctopusEnergy) integration). Any sensor in GBP/kWh or p/kWh works |
+| Upcoming rates (optional) | the `event.…_current_day_rates` and `event.…_next_day_rates` entities |
+| Fold while below | p/kWh, default 0 = only negative prices |
+| When the price rises | **Smart** (default), **Cheapest** (always pause) or **Finish** the current work unit |
+| Never finish above | default 30 p/kWh, 0 = no limit |
+| Safety margin | default 30 min before the timeout or deadline |
+
+While the price is below your level the machine folds. Once it is not, **Smart** pauses the work unit, which keeps its progress, and takes no new work. It finishes the unit only when that is needed to make its **timeout** (after which F@h gives it to someone else and the bonus is lost), and picks the cheapest time left to do it. If the timeout can't be met it aims for the deadline. With no upcoming rates it waits until the last safe moment, because it can't know what later prices will be. A unit with under 10 minutes left is just finished.
+
+Notes: a pause takes the machine back to the unit's last checkpoint when it resumes. The ETA is remembered from when the unit was last running; if it was never seen running, 6 hours for a whole unit is assumed. If the price sensor becomes unavailable the machine pauses. A manual Fold or Pause holds until the next price decision. Turning price control off leaves the machine as it is. With solar control also on, solar keeps the machine folding while there is surplus, and a negative price keeps it folding when the sun fades.
+
+Each decision fires a `foldingathome_price_action` event (`device`, `command`, `price_p`, `reason`).
+
 ## Dashboard card
 
 The integration ships its own dashboard cards. There's nothing to install: after a restart (and a browser refresh), edit a dashboard, choose **Add card**, and search for **Folding@home**. Both cards have a visual editor, so every option below can be set without YAML.
@@ -124,6 +144,7 @@ projects_height: 400     # optional, height of the scrolling box (px)
   * **Master controls:** Fold / Finish / Pause. The current mode is outlined.
   * **CPU:** status light, progress bar, project, ETA, the CPUs setting, and the idle/battery/keep-awake/beta switches.
   * **GPUs:** every detected GPU with status light, progress, project, PPD, and its on/off switch.
+  * **Negative price:** on/off, live price and what it is doing, what to do when the price rises, and the price levels.
   * **Solar:** on/off, live status and surplus, **priority**, what to do when the sun fades, start/stop thresholds and delays.
 * **Impact / Projects box,** with a toggle at the top right. The card remembers your choice on each device.
   * **Impact:** how your work is helping. Each research topic shows the work units finished in the time window, one block per WU; outlined green blocks are running right now. Click a topic to see its projects.
@@ -175,12 +196,12 @@ Give your powerful machines priority **1** and the "extra" machines **2, 3, …*
 
 | Type | Entities |
 |---|---|
-| Sensor | Status (incl. *offline*), Points per day, Running work units, CPUs in use, Current project, Projects worked, Work units completed, Base credit earned, Last work unit finished, Solar status, Client version |
+| Sensor | Price status, Status (incl. *offline*), Points per day, Running work units, CPUs in use, Current project, Projects worked, Work units completed, Base credit earned, Last work unit finished, Solar status, Client version |
 | Sensor (CPU + **every detected GPU**) | progress, PPD, ETA, project, status (*Running*, *Idle*, *Disabled*, …), shown even when no work unit is assigned. Identical cards are numbered (GPU 1, GPU 2 …). The progress sensor carries the full WU details as attributes. |
 | Binary sensor | Online, Computing |
 | Button | Fold, Pause, Finish |
 | Select | Mode (fold/pause/finish), Solar stop action |
-| Switch | Folding (on = fold, off = pause), Solar control, **one switch per GPU** (fold on that GPU, like the web app's *Enabled* box), and per group: Only when idle, While on battery, Keep awake, Beta projects |
+| Switch | Folding (on = fold, off = pause), Solar control, Price control, **one switch per GPU** (fold on that GPU, like the web app's *Enabled* box), and per group: Only when idle, While on battery, Keep awake, Beta projects |
 | Number | CPUs (per group), solar priority, solar thresholds/delays |
 
 A machine you unlink from the account is removed from HA at the next account refresh (every 15 min, or press *Refresh*).

@@ -37,6 +37,13 @@ from .const import (
     CONF_ACCOUNT,
     CONF_EMAIL,
     CONF_MACHINES,
+    CONF_PRICE_BELOW,
+    CONF_PRICE_ENABLED,
+    CONF_PRICE_ENTITY,
+    CONF_PRICE_FORECAST,
+    CONF_PRICE_MARGIN,
+    CONF_PRICE_MAX,
+    CONF_PRICE_MODE,
     CONF_PRIVATE_KEY,
     CONF_SID,
     CONF_SOLAR_ENABLED,
@@ -44,18 +51,38 @@ from .const import (
     CONF_SOLAR_SOC_ENTITY,
     CONF_SOLAR_SURPLUS_ENTITY,
     DOMAIN,
+    EVENT_PRICE_ACTION,
     EVENT_SOLAR_ACTION,
     EVENT_WU_COMPLETED,
+    PRICE_DEFAULTS,
+    PRICE_DISABLED,
+    PRICE_FINISHING,
+    PRICE_FOLDING,
+    PRICE_NO_SENSOR,
+    PRICE_PAUSED,
+    PRICE_SOLAR,
+    PRICE_UNAVAILABLE,
     SOLAR_DEFAULTS,
     STATE_FINISH,
     STATE_FOLD,
+    STATE_PAUSE,
     STATS_INTERVAL_SECONDS,
     STATUS_FINISHING,
     STATUS_FOLDING,
+    STATUS_PAUSED,
     STATUS_WAITING,
     STORAGE_VERSION,
 )
 from .model import MachineView, build_machine
+from .price import (
+    Job,
+    PriceController,
+    PriceSettings,
+    decide,
+    parse_rates,
+    price_pence,
+    remaining_seconds,
+)
 from .projects import TOPIC_OTHER, ProjectTracker, info_is_current, project_topic
 from .solar import (
     SolarLogic,
@@ -70,6 +97,8 @@ from .solar import (
 _LOGGER = logging.getLogger(__name__)
 
 PUSH_DEBOUNCE = 2.0
+ETA_STORE_KEY = "_price_eta"
+UNFINISHED_STATES = {"ASSIGN", "DOWNLOAD", "CORE", "RUN", "FINISH", "PAUSE", "WAIT"}
 SOLAR_TICK = dt.timedelta(seconds=30)
 
 type FahConfigEntry = ConfigEntry[FahAccountCoordinator]
@@ -87,6 +116,10 @@ class MachineContext:
         self.solar_last_action_time: dt.datetime | None = None
         self.solar_readings = SolarReadings(surplus=None)
         self.history_imported = tracker.wu_count > 0
+        self.price: PriceController | None = None
+        self.price_unsubs: list[CALLBACK_TYPE] = []
+        self.price_last_action: str | None = None
+        self.price_last_action_time: dt.datetime | None = None
 
 
 class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
@@ -174,6 +207,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             self.hass, self.async_refresh_stats(), "fah stats"
         )
         self.async_setup_solar()
+        self.async_setup_price()
 
     async def _wait_for_machines(self, timeout: float) -> None:
         expected = {m["id"] for m in self.account.get("machines") or [] if m.get("id")}
@@ -189,9 +223,10 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             unsub()
         self._unsubs.clear()
         for ctx in self.contexts.values():
-            for unsub in ctx.solar_unsubs:
+            for unsub in ctx.solar_unsubs + ctx.price_unsubs:
                 unsub()
             ctx.solar_unsubs.clear()
+            ctx.price_unsubs.clear()
         if self._push_unsub:
             self._push_unsub()
             self._push_unsub = None
@@ -233,6 +268,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             for adder in self._machine_adders:
                 adder(machine_id)
             self.async_setup_solar(machine_id)
+            self.async_setup_price(machine_id)
         elif name:
             ctx.machine.name = name
         return ctx
@@ -323,7 +359,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
     def async_forget_machine(self, machine_id: str) -> None:
         """Drop a machine (unlinked / device deleted), stopping its solar timers."""
         ctx = self.contexts.pop(machine_id, None)
-        for unsub in ctx.solar_unsubs if ctx else []:
+        for unsub in ctx.solar_unsubs + ctx.price_unsubs if ctx else []:
             unsub()
 
     def machine(self, machine_id: str) -> FahMachine:
@@ -708,9 +744,9 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
 
     # ---------------------------------------------------------------- solar
     def machine_options(self, machine_id: str) -> dict[str, Any]:
-        """Solar options of one machine merged with defaults."""
+        """Solar and price options of one machine merged with defaults."""
         per = (self.config_entry.options.get(CONF_MACHINES) or {}).get(machine_id) or {}
-        return {**SOLAR_DEFAULTS, **per}
+        return {**SOLAR_DEFAULTS, **PRICE_DEFAULTS, **per}
 
     @callback
     def async_update_machine_options(self, machine_id: str, values: dict[str, Any]) -> None:
@@ -719,7 +755,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         machines = dict(options.get(CONF_MACHINES) or {})
         per = dict(machines.get(machine_id) or {})
         per.update(values)
-        for key in (CONF_SOLAR_SURPLUS_ENTITY, CONF_SOLAR_SOC_ENTITY, CONF_SOLAR_IMPORT_ENTITY):
+        for key in (CONF_SOLAR_SURPLUS_ENTITY, CONF_SOLAR_SOC_ENTITY, CONF_SOLAR_IMPORT_ENTITY, CONF_PRICE_ENTITY, CONF_PRICE_FORECAST):
             if key in per and not per[key]:
                 per.pop(key)
         machines[machine_id] = per
@@ -851,6 +887,9 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         skip = (command == STATE_FOLD and status == STATUS_FOLDING) or (
             command == STATE_FINISH and status == STATUS_FINISHING
         )
+        if command != STATE_FOLD and ctx.price is not None and ctx.price.command == STATE_FOLD:
+            skip = True  # electricity is cheap: the price control keeps it folding
+            command = STATE_FOLD
         if not skip:
             try:
                 await mach.set_state(command)
@@ -911,3 +950,181 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             )
         return attrs
 
+
+    # ---------------------------------------------------------------- price
+    @callback
+    def async_setup_price(self, machine_id: str | None = None) -> None:
+        """(Re)configure price control for one or all machines."""
+        ids = [machine_id] if machine_id else list(self.contexts)
+        for mid in ids:
+            ctx = self.contexts.get(mid)
+            if ctx is None:
+                continue
+            for unsub in ctx.price_unsubs:
+                unsub()
+            ctx.price_unsubs.clear()
+            opts = self.machine_options(mid)
+            if not opts[CONF_PRICE_ENABLED] or not opts.get(CONF_PRICE_ENTITY):
+                ctx.price = None
+                continue
+            if ctx.price is None:
+                ctx.price = PriceController()
+            entities = [opts[CONF_PRICE_ENTITY], *(opts.get(CONF_PRICE_FORECAST) or [])]
+
+            @callback
+            def _state_event(_event: Event, mid: str = mid) -> None:
+                self.hass.async_create_task(self._async_price_evaluate(mid))
+
+            async def _tick(_now: Any, mid: str = mid) -> None:
+                await self._async_price_evaluate(mid)
+
+            ctx.price_unsubs.append(
+                async_track_state_change_event(self.hass, entities, _state_event)
+            )
+            ctx.price_unsubs.append(async_track_time_interval(self.hass, _tick, SOLAR_TICK))
+            self.hass.async_create_task(self._async_price_evaluate(mid))
+        self.async_update_listeners()
+
+    def _read_price(self, opts: dict[str, Any]) -> float | None:
+        state = self.hass.states.get(opts[CONF_PRICE_ENTITY])
+        if state is None:
+            return None
+        return price_pence(state.state, state.attributes.get("unit_of_measurement"))
+
+    def _price_jobs(self, view: MachineView) -> list[Job]:
+        """Unfinished units, remembering each ETA while it is still running."""
+        seen: dict[str, list[float]] = self._stored.setdefault(ETA_STORE_KEY, {})
+        jobs = []
+        for unit in view.units:
+            if unit.state not in UNFINISHED_STATES or unit.progress >= 100:
+                continue
+            running = unit.state in ("RUN", "FINISH")
+            if running and unit.eta_seconds:
+                # Save only for a new unit: a delayed save restarts on every call
+                if seen.pop(unit.id, None) is None:
+                    self._save_later()
+                seen[unit.id] = [unit.eta_seconds, unit.progress]
+                while len(seen) > 100:
+                    seen.pop(next(iter(seen)))
+            last = seen.get(unit.id)
+            jobs.append(
+                Job(
+                    remaining_seconds(
+                        unit.progress, unit.eta_seconds, running, tuple(last) if last else None
+                    ),
+                    unit.timeout,
+                    unit.deadline,
+                )
+            )
+        return jobs
+
+    async def _async_price_evaluate(self, machine_id: str) -> None:
+        async with self._solar_lock:
+            await self._async_price_evaluate_locked(machine_id)
+
+    async def _async_price_evaluate_locked(self, machine_id: str) -> None:
+        ctx = self.contexts.get(machine_id)
+        if ctx is None or ctx.price is None:
+            return
+        controller = ctx.price
+        if not ctx.machine.connected or not ctx.machine.state:
+            controller.command = None  # decide afresh when it comes back
+            return
+        opts = self.machine_options(machine_id)
+        price = self._read_price(opts)
+        if price is None and controller.command is None:
+            return  # sensor not loaded yet: leave the machine alone
+        view = build_machine(ctx.machine.state)
+        slots = [
+            slot
+            for entity_id in opts.get(CONF_PRICE_FORECAST) or []
+            if (state := self.hass.states.get(entity_id))
+            for slot in parse_rates(state.attributes.get("rates"))
+        ]
+        settings = PriceSettings(
+            below=float(opts[CONF_PRICE_BELOW]),
+            max_price=float(opts[CONF_PRICE_MAX]),
+            mode=opts[CONF_PRICE_MODE],
+            margin_s=float(opts[CONF_PRICE_MARGIN]) * 60,
+        )
+        decision = controller.update(
+            decide(dt.datetime.now(dt.UTC), price, self._price_jobs(view), slots, settings),
+            price,
+            settings.mode,
+            settings.max_price,
+        )
+        solar_on = ctx.solar_logic is not None and ctx.solar_logic.on
+        if solar_on and decision.command != STATE_FOLD:
+            # Spare solar power costs nothing: solar control keeps the machine
+            controller.command = None
+        elif decision.command != controller.command:
+            await self._async_price_act(ctx, controller, decision, view.status)
+        self.async_update_listeners()
+
+    async def _async_price_act(
+        self, ctx: MachineContext, controller: PriceController, decision: Any, status: str
+    ) -> None:
+        command = decision.command
+        name = self.machine_name(ctx.machine.id)
+        skip = (
+            (command == STATE_FOLD and status == STATUS_FOLDING)
+            or (command == STATE_FINISH and status == STATUS_FINISHING)
+            or (command == STATE_PAUSE and status == STATUS_PAUSED)
+        )
+        if not skip:
+            try:
+                await ctx.machine.set_state(command)
+            except FahConnectionError as err:
+                _LOGGER.warning("Price control could not reach %s: %s", name, err)
+                return  # retried on the next tick
+        controller.command = command
+        _LOGGER.info("Price control %s: %s (%s)", name, command, decision.reason)
+        ctx.price_last_action = f"{command}: {decision.reason}"
+        ctx.price_last_action_time = dt.datetime.now(dt.UTC)
+        self.hass.bus.async_fire(
+            EVENT_PRICE_ACTION,
+            {
+                "device": name,
+                "machine_id": ctx.machine.id,
+                "config_entry_id": self.config_entry.entry_id,
+                "command": command,
+                "price_p": controller.price,
+                "reason": decision.reason,
+            },
+        )
+
+    def price_status(self, machine_id: str) -> str:
+        """Status for the price sensor."""
+        opts = self.machine_options(machine_id)
+        if not opts[CONF_PRICE_ENABLED]:
+            return PRICE_DISABLED
+        ctx = self.contexts.get(machine_id)
+        if not opts.get(CONF_PRICE_ENTITY) or ctx is None or ctx.price is None:
+            return PRICE_NO_SENSOR
+        if self._read_price(opts) is None:
+            return PRICE_UNAVAILABLE
+        if ctx.solar_logic is not None and ctx.solar_logic.on and ctx.price.command != STATE_FOLD:
+            return PRICE_SOLAR
+        return {STATE_FOLD: PRICE_FOLDING, STATE_FINISH: PRICE_FINISHING}.get(
+            ctx.price.command, PRICE_PAUSED
+        )
+
+    def price_attributes(self, machine_id: str) -> dict[str, Any]:
+        """Attributes for the price sensor."""
+        ctx = self.contexts.get(machine_id)
+        if ctx is None:
+            return {}
+        opts = self.machine_options(machine_id)
+        return {
+            "price_p_per_kwh": (
+                None if ctx.price is None or ctx.price.price is None else round(ctx.price.price, 3)
+            ),
+            "reason": ctx.price.reason if ctx.price else None,
+            "fold_below_p": opts[CONF_PRICE_BELOW],
+            "max_price_p": opts[CONF_PRICE_MAX],
+            "mode": opts[CONF_PRICE_MODE],
+            "last_action": ctx.price_last_action,
+            "last_action_time": (
+                ctx.price_last_action_time.isoformat() if ctx.price_last_action_time else None
+            ),
+        }

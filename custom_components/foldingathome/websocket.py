@@ -23,16 +23,17 @@ from .projects import project_topic
 MACHINE_KEYS = {
     "sensor": [
         "status", "ppd", "current_project", "running_units", "cpus_used",
-        "projects_worked", "wus_completed", "last_wu", "solar_status", "version",
+        "projects_worked", "wus_completed", "last_wu", "solar_status", "price_status",
+        "version",
     ],
     "binary_sensor": ["online", "folding"],
     "button": ["button_fold", "button_pause", "button_finish"],
-    "select": ["mode", "solar_stop_action"],
-    "switch": ["folding_switch", "solar_control"],
+    "select": ["mode", "solar_stop_action", "price_mode"],
+    "switch": ["folding_switch", "solar_control", "price_control"],
     "number": [
         "solar_priority", "solar_start_w", "solar_stop_w", "solar_start_delay",
         "solar_stop_delay", "solar_finish_above", "solar_min_soc", "solar_stop_soc",
-        "solar_max_import_w",
+        "solar_max_import_w", "price_below_p", "price_max_p",
     ],
 }
 ACCOUNT_KEYS = {

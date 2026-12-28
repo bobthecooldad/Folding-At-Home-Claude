@@ -63,6 +63,7 @@ async def _async_update_listener(hass: HomeAssistant, entry: FahConfigEntry) -> 
     """Options changed (solar settings): apply live, no reload."""
     coordinator = entry.runtime_data
     coordinator.async_setup_solar()
+    coordinator.async_setup_price()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FahConfigEntry) -> bool:

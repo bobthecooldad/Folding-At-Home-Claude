@@ -125,6 +125,46 @@ SOLAR_DEFAULTS: Final = {
     CONF_SOLAR_PRIORITY: 1,  # 1 = highest; equal numbers run independently
 }
 
+# Price options (negative / cheap electricity)
+CONF_PRICE_ENABLED: Final = "price_enabled"
+CONF_PRICE_ENTITY: Final = "price_entity"
+CONF_PRICE_FORECAST: Final = "price_forecast_entities"
+CONF_PRICE_BELOW: Final = "price_below_p"
+CONF_PRICE_MAX: Final = "price_max_p"
+CONF_PRICE_MODE: Final = "price_mode"
+CONF_PRICE_MARGIN: Final = "price_margin_min"
+
+PRICE_MODE_SMART: Final = "smart"
+PRICE_MODE_PAUSE: Final = "pause"
+PRICE_MODE_FINISH: Final = "finish"
+PRICE_MODES: Final = [PRICE_MODE_SMART, PRICE_MODE_PAUSE, PRICE_MODE_FINISH]
+
+PRICE_DEFAULTS: Final = {
+    CONF_PRICE_ENABLED: False,
+    CONF_PRICE_BELOW: 0.0,  # p/kWh: fold while the price is below this
+    CONF_PRICE_MAX: 30.0,  # p/kWh: never finish above this, 0 = no limit
+    CONF_PRICE_MODE: PRICE_MODE_SMART,
+    CONF_PRICE_MARGIN: 30,  # minutes of safety before a timeout / deadline
+}
+
+# Price controller status values
+PRICE_DISABLED: Final = "disabled"
+PRICE_NO_SENSOR: Final = "no_sensor"
+PRICE_UNAVAILABLE: Final = "price_unavailable"
+PRICE_FOLDING: Final = "folding_cheap"
+PRICE_FINISHING: Final = "finishing"
+PRICE_PAUSED: Final = "paused"
+PRICE_SOLAR: Final = "solar_in_charge"
+PRICE_STATUSES: Final = [
+    PRICE_DISABLED,
+    PRICE_NO_SENSOR,
+    PRICE_UNAVAILABLE,
+    PRICE_FOLDING,
+    PRICE_FINISHING,
+    PRICE_PAUSED,
+    PRICE_SOLAR,
+]
+
 # Solar controller status values
 SOLAR_DISABLED: Final = "disabled"
 SOLAR_NO_SENSOR: Final = "no_sensor"
@@ -148,6 +188,7 @@ SOLAR_STATUSES: Final = [
 # ---------------------------------------------------------------------------
 EVENT_WU_COMPLETED: Final = "foldingathome_wu_completed"
 EVENT_SOLAR_ACTION: Final = "foldingathome_solar_action"
+EVENT_PRICE_ACTION: Final = "foldingathome_price_action"
 
 SERVICE_FOLD: Final = "fold"
 SERVICE_PAUSE: Final = "pause"

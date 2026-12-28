@@ -1,0 +1,166 @@
+"""Negative / cheap electricity price control."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+from homeassistant.core import HomeAssistant
+
+from custom_components.foldingathome.price import (
+    Job,
+    PriceController,
+    PriceSettings,
+    RateSlot,
+    decide,
+    parse_rates,
+    price_pence,
+    remaining_seconds,
+)
+
+from .fah_cloud_mock import MockCloud
+from .test_integration import _eid, _login, _wait
+
+NOW = dt.datetime(2026, 12, 28, 17, 0, tzinfo=dt.UTC)
+H = dt.timedelta(hours=1)
+
+
+def _cfg(**kw) -> PriceSettings:
+    return PriceSettings(**{"below": 0, "max_price": 30, "mode": "smart", "margin_s": 1800, **kw})
+
+
+def _job(hours, timeout_h=24, deadline_h=48) -> Job:
+    return Job(hours * 3600, NOW + timeout_h * H, NOW + deadline_h * H)
+
+
+def _slot(start_h, end_h, price) -> RateSlot:
+    return RateSlot(NOW + start_h * H, NOW + end_h * H, price)
+
+
+def test_negative_price_folds():
+    assert decide(NOW, -0.5, [], [], _cfg()).command == "fold"
+    assert decide(NOW, 0.0, [_job(2)], [], _cfg()).command == "pause"  # zero is not negative
+
+
+def test_pause_when_there_is_time_to_spare():
+    assert decide(NOW, 20, [_job(2)], [], _cfg()).command == "pause"
+    assert decide(NOW, 20, [], [], _cfg()).command == "pause"  # no new work at full price
+
+
+def test_finish_only_when_the_timeout_needs_it():
+    assert decide(NOW, 20, [_job(2, timeout_h=2.5)], [], _cfg()).command == "finish"
+    assert decide(NOW, 20, [_job(2, timeout_h=3)], [], _cfg()).command == "pause"
+    # timeout already unreachable: aim for the deadline instead
+    d = decide(NOW, 20, [_job(2, timeout_h=1, deadline_h=2.5)], [], _cfg())
+    assert d.command == "finish" and "deadline" in d.reason
+    d = decide(NOW, 20, [_job(5, timeout_h=1, deadline_h=2)], [], _cfg())
+    assert d.command == "pause" and "deadline" in d.reason
+
+
+def test_price_limit_wins_over_timeout():
+    assert decide(NOW, 35, [_job(2, timeout_h=2.5, deadline_h=2.5)], [], _cfg()).command == "pause"
+    assert decide(NOW, 35, [_job(2, 2.5, 2.5)], [], _cfg(max_price=0)).command == "finish"
+
+
+def test_uses_the_cheapest_published_time():
+    job = _job(2, timeout_h=10)
+    cheaper_later = [_slot(0, 4, 20), _slot(4, 6, -1), _slot(6, 12, 25)]
+    assert decide(NOW, 20, [job], cheaper_later, _cfg()).command == "pause"
+    dearer_later = [_slot(0, 2.5, 5), _slot(2.5, 12, 25)]
+    assert decide(NOW, 5, [job], dearer_later, _cfg()).command == "pause"  # 16:30-18:30 is just as cheap
+    assert decide(NOW + 0.5 * H, 5, [job], dearer_later, _cfg()).command == "finish"
+    # published prices above the limit can't be used: run before the peak
+    peak = [_slot(0, 2, 20), _slot(2, 12, 40)]
+    assert decide(NOW, 20, [_job(2, timeout_h=10, deadline_h=10)], peak, _cfg()).command == "finish"
+
+
+def test_modes_and_edge_cases():
+    urgent = [_job(2, timeout_h=2.5)]
+    assert decide(NOW, 20, urgent, [], _cfg(mode="pause")).command == "pause"
+    assert decide(NOW, 20, [_job(2)], [], _cfg(mode="finish")).command == "finish"
+    assert decide(NOW, 20, [_job(0.1)], [], _cfg()).command == "finish"  # nearly done
+    assert decide(NOW, None, [_job(2)], [], _cfg()).command == "pause"
+
+
+def test_started_finish_is_not_interrupted_unless_dearer():
+    c = PriceController()
+    c.command = c.update(decide(NOW, 20, [_job(2, 2.5)], [], _cfg()), 20, "smart", 30).command
+    pause = decide(NOW, 20, [_job(1)], [], _cfg())
+    assert c.update(pause, 20, "smart", 30).command == "finish"
+    assert c.update(decide(NOW, 25, [_job(1)], [], _cfg()), 25, "smart", 30).command == "pause"
+
+
+def test_units_and_rates():
+    assert price_pence("-0.0123", "GBP/kWh") == -1.23
+    assert price_pence("4.5", "p/kWh") == 4.5
+    assert price_pence("unavailable", "GBP/kWh") is None
+    slots = parse_rates(
+        [
+            {"start": NOW + H, "end": NOW + 2 * H, "value_inc_vat": 0.2},
+            {"start": "2026-12-28T17:00:00Z", "end": "2026-12-28T18:00:00Z", "value_inc_vat": -0.01},
+            {"start": "junk"},
+        ]
+    )
+    assert [s.price for s in slots] == [-1.0, 20.0]
+    assert remaining_seconds(50, 3600, True, None) == 3600
+    assert remaining_seconds(50, None, False, (3600, 50)) == 3600
+    assert remaining_seconds(75, None, False, (3600, 50)) == 1800
+    assert remaining_seconds(50, None, False, None) == 3 * 3600
+
+
+async def test_price_control_end_to_end(hass: HomeAssistant, cloud: MockCloud) -> None:
+    rig1, rig2 = list(cloud.machines.values())
+    for m in (rig1, rig2):
+        m.state["groups"][""]["config"]["paused"] = True
+
+    def price(value: str) -> None:
+        hass.states.async_set("sensor.rate", value, {"unit_of_measurement": "GBP/kWh"})
+
+    def paused() -> list[bool]:
+        return [m.state["groups"][""]["config"]["paused"] for m in (rig1, rig2)]
+
+    price("0.20")
+    entry = await _login(hass)
+    await _wait(lambda: rig1.sessions and rig2.sessions)
+    await hass.async_block_till_done()
+
+    # options flow, applied to every machine
+    flow = hass.config_entries.options
+    result = await flow.async_init(entry.entry_id)
+    result = await flow.async_configure(result["flow_id"], {"next_step_id": "price_machine"})
+    result = await flow.async_configure(result["flow_id"], {"machine": rig1.id})
+    assert result["step_id"] == "price"
+    result = await flow.async_configure(result["flow_id"], {"price_enabled": True})
+    assert result["errors"] == {"price_entity": "price_required"}
+    result = await flow.async_configure(
+        result["flow_id"],
+        {"price_enabled": True, "price_entity": "sensor.rate", "all_machines": True},
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    status = _eid(hass, "sensor", f"{rig2.id}_price_status")
+    assert hass.states.get(status).state == "paused"
+    assert paused() == [True, True]
+
+    price("-0.02")
+    await _wait(lambda: paused() == [False, False])
+    await _wait(lambda: hass.states.get(status).state == "folding_cheap")
+    assert hass.states.get(status).attributes["price_p_per_kwh"] == -2.0
+
+    # positive again: the units have hours to spare before their timeouts
+    price("0.20")
+    await _wait(lambda: paused() == [True, True])
+
+    # "finish" mode from the entity
+    await hass.services.async_call(
+        "select",
+        "select_option",
+        {"entity_id": _eid(hass, "select", f"{rig1.id}_price_mode"), "option": "finish"},
+        blocking=True,
+    )
+    await _wait(lambda: rig1.state["groups"][""]["config"]["finish"] is True)
+
+    await hass.services.async_call(
+        "switch", "turn_off", {"entity_id": _eid(hass, "switch", f"{rig2.id}_price_control")}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(status).state == "disabled"

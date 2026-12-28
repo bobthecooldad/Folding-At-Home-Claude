@@ -42,7 +42,8 @@
         "title": "Folding@home options",
         "menu_options": {
           "identity": "User, team and passkey (whole account)",
-          "solar_machine": "Solar control (per machine)"
+          "solar_machine": "Solar control (per machine)",
+          "price_machine": "Electricity price control (per machine)"
         }
       },
       "identity": {
@@ -91,6 +92,32 @@
           "solar_start_w": "With several machines, stagger the start thresholds (e.g. 300 W, 600 W, 900 W) so they start one after another.",
           "solar_priority": "With several machines on solar control: lower-priority machines start only after all higher-priority ones are folding, and stop first when the sun fades. Machines with the same number work independently."
         }
+      },
+      "price_machine": {
+        "title": "Electricity price control",
+        "description": "Choose the machine to configure.",
+        "data": {
+          "machine": "Machine"
+        }
+      },
+      "price": {
+        "title": "Electricity price control",
+        "description": "Machine: **{machine}**\n\nFold while electricity is negative (or below your level). After that, pause or finish the work unit according to its timeout and the price.",
+        "data": {
+          "price_enabled": "Enable price control",
+          "price_entity": "Current price sensor",
+          "price_forecast_entities": "Upcoming rates (optional)",
+          "price_below_p": "Fold while the price is below",
+          "price_mode": "When the price is no longer below that",
+          "price_max_p": "Never finish a work unit above (0 = no limit)",
+          "price_margin_min": "Safety margin before the timeout",
+          "all_machines": "Apply to all machines"
+        },
+        "data_description": {
+          "price_entity": "Octopus Energy: the electricity \"current rate\" sensor. Other sensors must be in GBP/kWh or p/kWh.",
+          "price_forecast_entities": "Octopus Energy: the \"current day rates\" and \"next day rates\" events. With them the unit is finished at the cheapest time before its timeout.",
+          "price_below_p": "0 means only negative prices."
+        }
       }
     },
     "error": {
@@ -104,7 +131,8 @@
       "cannot_save": "Could not save the account settings (see the log).",
       "surplus_required": "Choose a surplus sensor to enable solar control.",
       "stop_above_start": "The stop threshold must be lower than the start threshold.",
-      "stop_soc_above_min": "The battery stop level can't be above the start level."
+      "stop_soc_above_min": "The battery stop level can't be above the start level.",
+      "price_required": "Choose a price sensor to enable price control."
     },
     "abort": {
       "no_machines": "No machines are linked to this account yet."
@@ -128,6 +156,13 @@
         "pause": "Pause immediately",
         "finish": "Finish the current work unit",
         "smart": "Finish if progress is above the threshold, otherwise pause"
+      }
+    },
+    "price_mode": {
+      "options": {
+        "smart": "Smart: pause, and finish only when needed to meet the timeout",
+        "pause": "Cheapest: always pause (the unit may expire)",
+        "finish": "Finish the current work unit straight away"
       }
     }
   },
@@ -196,6 +231,12 @@
       },
       "solar_priority": {
         "name": "Solar priority"
+      },
+      "price_below": {
+        "name": "Price fold below"
+      },
+      "price_max": {
+        "name": "Price finish limit"
       }
     },
     "select": {
@@ -226,6 +267,14 @@
           "pause": "Pause",
           "finish": "Finish",
           "smart": "Smart"
+        }
+      },
+      "price_mode": {
+        "name": "Price rises action",
+        "state": {
+          "smart": "Smart: pause, and finish only when needed to meet the timeout",
+          "pause": "Cheapest: always pause (the unit may expire)",
+          "finish": "Finish the current work unit straight away"
         }
       }
     },
@@ -314,6 +363,18 @@
       },
       "topic_wus": {
         "name": "{topic} work units"
+      },
+      "price_status": {
+        "name": "Price status",
+        "state": {
+          "disabled": "Disabled",
+          "no_sensor": "No price sensor",
+          "price_unavailable": "Price unavailable",
+          "folding_cheap": "Folding (cheap power)",
+          "finishing": "Finishing work unit",
+          "paused": "Paused until cheap",
+          "solar_in_charge": "Solar in charge"
+        }
       }
     },
     "switch": {
@@ -322,6 +383,9 @@
       },
       "solar_control": {
         "name": "Solar control"
+      },
+      "price_control": {
+        "name": "Price control"
       }
     },
     "text": {

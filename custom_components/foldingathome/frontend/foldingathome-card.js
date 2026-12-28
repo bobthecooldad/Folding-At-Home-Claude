@@ -36,6 +36,16 @@ const MACHINE_STATUS = {
   offline: ["grey", "Offline"],
 };
 
+const PRICE_STATUS = {
+  disabled: "Off",
+  no_sensor: "No price sensor",
+  price_unavailable: "Price unavailable",
+  folding_cheap: "Folding on cheap power",
+  finishing: "Finishing the work unit",
+  paused: "Paused until cheap",
+  solar_in_charge: "Solar in charge",
+};
+const PRICE_MODES = { smart: "Smart", pause: "Cheapest (pause)", finish: "Finish unit" };
 const SOLAR_STATUS = {
   disabled: "Off",
   no_sensor: "No surplus sensor",
@@ -302,7 +312,7 @@ class FoldingAtHomeCard extends HTMLElement {
       const s = this._st(id);
       if (!s) return id + "=?";
       const a = s.attributes;
-      return `${id}=${s.state}|${a.surplus_w ?? ""}|${a.transition_in_s ?? ""}|${a.max ?? ""}`;
+      return `${id}=${s.state}|${a.surplus_w ?? ""}|${a.transition_in_s ?? ""}|${a.price_p_per_kwh ?? ""}|${a.reason ?? ""}|${a.max ?? ""}`;
     });
     return JSON.stringify([this._error, this._layout ? this._layout.length : -1, [...this._expanded], parts,
       (this._layout || []).map((a) => a.projects.length), this._currentView, this._topicFilter,
@@ -536,7 +546,32 @@ class FoldingAtHomeCard extends HTMLElement {
         </div>` : `<div class="muted small">Turn on to fold on spare solar power. Choose the surplus sensor under the integration's Configure → Solar control.</div>`}
       </section>`;
 
-    return `<div class="col">${computer}${master}<div class="cpus">${cpu}</div>${gpu}${solar}</div>`;
+    // ---- Electricity price
+    const priceOn = this._val(e.price_control) === "on";
+    const priceState = this._val(e.price_status);
+    const pence = this._attr(e.price_status, "price_p_per_kwh");
+    const reason = this._attr(e.price_status, "reason");
+    const modeSel = e.price_mode ? this._st(e.price_mode) : null;
+    const price = `<section class="box price">
+        <div class="row head">
+          <span class="boxtitle grow">Negative price</span>${this._toggle(e.price_control, priceOn ? "On" : "Off")}
+        </div>
+        <div class="row sub" data-action="more" data-entity="${esc(e.price_status || "")}">
+          <span>${esc(PRICE_STATUS[priceState] || priceState || "–")}</span>
+          <span>${pence != null ? esc(Number(pence).toFixed(2)) + " p/kWh" : ""}</span>
+        </div>
+        ${priceOn && reason ? `<div class="muted small">${esc(reason)}</div>` : ""}
+        ${priceState === "no_sensor" ? `<div class="muted small">Choose the price sensor under the integration's Configure → Electricity price control.</div>` : ""}
+        ${priceOn ? `<div class="opts grid2">
+          ${modeSel ? `<label class="num"><span>When price rises</span><select data-action="select" data-entity="${esc(e.price_mode)}">
+            ${(modeSel.attributes.options || []).map((o) => `<option value="${esc(o)}" ${o === modeSel.state ? "selected" : ""}>${esc(PRICE_MODES[o] || o)}</option>`).join("")}
+          </select></label>` : ""}
+          ${this._number(e.price_below_p, "Fold below", "p")}
+          ${this._number(e.price_max_p, "Never above", "p")}
+        </div>` : `<div class="muted small">Turn on to fold while electricity is negative.</div>`}
+      </section>`;
+
+    return `<div class="col">${computer}${master}<div class="cpus">${cpu}</div>${gpu}${solar}${price}</div>`;
   }
 
   _renderProjects(acc) {
@@ -604,8 +639,8 @@ const STYLE = `
   .chip { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:16px;
     background:var(--secondary-background-color); color:var(--primary-text-color); font-size:.9em; cursor:pointer; }
   .machines { display:grid; grid-template-columns:repeat(auto-fit, minmax(270px, 1fr)); column-gap:12px; row-gap:8px; }
-  /* every computer spans 5 shared rows, so the boxes line up across columns */
-  .col { display:grid; grid-template-rows:subgrid; grid-row:span 5; row-gap:8px; min-width:0; }
+  /* every computer spans 6 shared rows, so the boxes line up across columns */
+  .col { display:grid; grid-template-rows:subgrid; grid-row:span 6; row-gap:8px; min-width:0; }
   .cpus { display:flex; flex-direction:column; gap:8px; }
   .cpus > .box { flex:1; }
   @supports not (grid-template-rows: subgrid) { .col { display:flex; flex-direction:column; gap:8px; } }
@@ -868,7 +903,7 @@ for (const card of [
   {
     type: "foldingathome-card",
     name: "Folding@home",
-    description: "All your Folding@home computers: controls, CPU, GPUs, solar, and what your work is helping (Impact or Projects).",
+    description: "All your Folding@home computers: controls, CPU, GPUs, solar, electricity price, and what your work is helping (Impact or Projects).",
   },
   {
     type: "foldingathome-research-card",

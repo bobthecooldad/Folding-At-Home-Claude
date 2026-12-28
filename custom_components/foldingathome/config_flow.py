@@ -414,10 +414,10 @@ class FahOptionsFlow(OptionsFlow):
             {
                 vol.Required(CONF_PRICE_ENABLED, default=opts[CONF_PRICE_ENABLED]): BooleanSelector(),
                 vol.Optional(CONF_PRICE_ENTITY, description=sv(CONF_PRICE_ENTITY)): EntitySelector(
-                    EntitySelectorConfig(domain=["sensor", "input_number"])
+                    EntitySelectorConfig(domain=["sensor", "input_number", "predbat"])
                 ),
                 vol.Optional(CONF_PRICE_FORECAST, description=sv(CONF_PRICE_FORECAST)): EntitySelector(
-                    EntitySelectorConfig(domain=["event", "sensor"], multiple=True)
+                    EntitySelectorConfig(multiple=True)
                 ),
                 vol.Required(CONF_PRICE_BELOW, default=opts[CONF_PRICE_BELOW]): pence(-100, 100),
                 vol.Required(CONF_PRICE_MODE, default=opts[CONF_PRICE_MODE]): SelectSelector(

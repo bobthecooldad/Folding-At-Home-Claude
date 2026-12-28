@@ -12,6 +12,7 @@ from custom_components.foldingathome.price import (
     PriceSettings,
     RateSlot,
     decide,
+    parse_forecast,
     parse_rates,
     price_pence,
     remaining_seconds,
@@ -195,3 +196,25 @@ async def test_upload_is_not_cut_off_and_stale_price_ignored(
     await hass.async_block_till_done()
     assert rig1.state["groups"][""]["config"]["paused"] is False  # still uploading
     assert coord.price_status(rig2.id) == "price_unavailable"  # not "negative"
+
+
+def test_predbat_forecast():
+    # repeated values are left out by Predbat: a price lasts until the next one
+    slots = parse_forecast(
+        {
+            "2026-12-28T17:00:00+0000": 20.0,
+            "2026-12-28T20:00:00+0000": -2.0,
+            "2026-12-28T21:00:00+0000": 18.0,
+            "2026-12-29T12:00:00+0000": 18.0,
+            "junk": 1,
+        },
+        "p",
+    )
+    assert [(s.price, (s.end - s.start) / H) for s in slots] == [(20, 3), (-2, 1), (18, 15), (18, 0.5)]
+    assert all(s.estimated for s in slots)
+    assert parse_forecast(None, "p") == []
+    # the negative hour Predbat expects is enough to finish in: wait for it
+    assert decide(NOW, 20, [_job(1, timeout_h=12)], slots, _cfg()).command == "pause"
+    # only estimates reach the timeout: 2 h spare, not 4
+    assert decide(NOW, 20, [_job(2, timeout_h=5)], slots, _cfg()).command == "pause"
+    assert decide(NOW, 20, [_job(2, timeout_h=4)], slots, _cfg()).command == "finish"

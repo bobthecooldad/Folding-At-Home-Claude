@@ -79,6 +79,7 @@ from .price import (
     PriceController,
     PriceSettings,
     decide,
+    parse_forecast,
     parse_rates,
     price_pence,
     remaining_seconds,
@@ -1047,12 +1048,15 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         if price is None and controller.command is None:
             return  # sensor not loaded yet: leave the machine alone
         view = build_machine(ctx.machine.state)
-        slots = [
-            slot
-            for entity_id in opts.get(CONF_PRICE_FORECAST) or []
-            if (state := self.hass.states.get(entity_id))
-            for slot in parse_rates(state.attributes.get("rates"))
-        ]
+        slots = []
+        for entity_id in opts.get(CONF_PRICE_FORECAST) or []:
+            if state := self.hass.states.get(entity_id):
+                slots += parse_rates(state.attributes.get("rates"))
+                slots += parse_forecast(
+                    state.attributes.get("results"), state.attributes.get("unit_of_measurement")
+                )
+        # Where a published rate and a forecast overlap, the published one wins
+        slots.sort(key=lambda s: s.estimated)
         settings = PriceSettings(
             below=float(opts[CONF_PRICE_BELOW]),
             max_price=float(opts[CONF_PRICE_MAX]),

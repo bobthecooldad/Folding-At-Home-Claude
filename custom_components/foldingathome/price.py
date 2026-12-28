@@ -32,15 +32,18 @@ NEARLY_DONE_S = 10 * 60
 # Spare time kept when prices are not published up to the limit: a peak above
 # the price limit could otherwise arrive just as the unit has to run
 UNPUBLISHED_PAD = dt.timedelta(hours=4)
+# The same when only forecast prices (Predbat) reach that far: they can be wrong
+ESTIMATE_PAD = dt.timedelta(hours=2)
 
 
 @dataclass(frozen=True)
 class RateSlot:
-    """A published future price."""
+    """A future price."""
 
     start: dt.datetime
     end: dt.datetime
     price: float
+    estimated: bool = False  # a forecast, not a published rate
 
 
 @dataclass(frozen=True)
@@ -86,21 +89,51 @@ def price_pence(value: Any, unit: str | None) -> float | None:
     return number * 100
 
 
+def _time(value: Any) -> dt.datetime | None:
+    if not isinstance(value, dt.datetime):
+        try:
+            value = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return value if value.tzinfo else None
+
+
 def parse_rates(rates: Any) -> list[RateSlot]:
     """The ``rates`` attribute of the Octopus Energy rate entities (GBP/kWh)."""
     out: list[RateSlot] = []
     for item in rates if isinstance(rates, list) else []:
         try:
-            start, end = (
-                v if isinstance(v, dt.datetime) else dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-                for v in (item["start"], item["end"])
-            )
+            start, end = _time(item["start"]), _time(item["end"])
             price = float(item["value_inc_vat"]) * 100
         except (KeyError, TypeError, ValueError):
             continue
-        if start.tzinfo and end.tzinfo and end > start:
+        if start and end and end > start and math.isfinite(price):
             out.append(RateSlot(start, end, price))
     return sorted(out, key=lambda s: s.start)
+
+
+def parse_forecast(results: Any, unit: str | None) -> list[RateSlot]:
+    """The ``results`` attribute of Predbat's rate entity: {time: price}.
+
+    Predbat leaves out repeated values, so each price lasts until the next
+    time listed (the last one for 30 minutes).
+    """
+    if not isinstance(results, dict):
+        return []
+    points = []
+    for stamp, value in results.items():
+        start, price = _time(stamp), price_pence(value, unit)
+        if start and price is not None:
+            points.append((start, price))
+    points.sort()
+    ends = [start for start, _price in points[1:]]
+    if points:
+        ends.append(points[-1][0] + CHUNK)
+    return [
+        RateSlot(start, end, price, estimated=True)
+        for (start, price), end in zip(points, ends, strict=True)
+        if end > start
+    ]
 
 
 def _chunks(
@@ -150,8 +183,9 @@ def run_now(
             ]
 
         until = limit - dt.timedelta(seconds=settings.margin_s)
-        if settings.max_price > 0 and not any(s.end >= until for s in slots):
-            until -= UNPUBLISHED_PAD
+        covering = [s for s in slots if s.end >= until]
+        if settings.max_price > 0 and all(s.estimated for s in covering):
+            until -= ESTIMATE_PAD if covering else UNPUBLISHED_PAD
         chunks = usable(until)
         if sum(c[1] for c in chunks) < job.remaining_s:
             # Inside the safety margin but still possible: don't give up on it

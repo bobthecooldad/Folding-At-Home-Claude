@@ -115,7 +115,7 @@
         },
         "data_description": {
           "price_entity": "Octopus Energy: the electricity \"current rate\" sensor. Other sensors must be in GBP/kWh or p/kWh.",
-          "price_forecast_entities": "Octopus Energy: the \"current day rates\" and \"next day rates\" events. With them the unit is finished at the cheapest time before its timeout.",
+          "price_forecast_entities": "Octopus Energy: the \"current day rates\" and \"next day rates\" events. Predbat: the predbat.rates entity, for estimates of the whole of tomorrow. You can pick both.",
           "price_below_p": "0 means only negative prices."
         }
       }

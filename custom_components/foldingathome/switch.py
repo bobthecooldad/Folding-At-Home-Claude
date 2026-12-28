@@ -9,9 +9,9 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import CONF_SOLAR_ENABLED, STATE_FOLD, STATE_PAUSE, STATUS_PAUSED
+from .const import CONF_PRICE_ENABLED, CONF_SOLAR_ENABLED, STATE_FOLD, STATE_PAUSE, STATUS_PAUSED
 from .coordinator import FahAccountCoordinator, FahConfigEntry
-from .entity import FahMachineEntity
+from .entity import FahAccountEntity, FahMachineEntity
 from .model import group_config
 
 PARALLEL_UPDATES = 1
@@ -31,10 +31,17 @@ async def async_setup_entry(
 ) -> None:
     """Set up switches."""
     coordinator = entry.runtime_data
+    async_add_entities([FahPriceAllSwitch(coordinator)])
 
     @callback
     def add_machine(mid: str) -> None:
-        async_add_entities([FahFoldingSwitch(coordinator, mid), FahSolarSwitch(coordinator, mid)])
+        async_add_entities(
+            [
+                FahFoldingSwitch(coordinator, mid),
+                FahSolarSwitch(coordinator, mid),
+                FahPriceSwitch(coordinator, mid),
+            ]
+        )
 
     known: set[tuple[str, str]] = set()
 
@@ -108,6 +115,56 @@ class FahSolarSwitch(FahMachineEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable."""
         self.coordinator.async_update_machine_options(self.machine_id, {CONF_SOLAR_ENABLED: False})
+
+
+class FahPriceSwitch(FahMachineEntity, SwitchEntity):
+    """Enable/disable negative / cheap price control for this machine."""
+
+    _attr_translation_key = "price_control"
+    _attr_icon = "mdi:currency-gbp"
+    _local = True
+
+    def __init__(self, coordinator: FahAccountCoordinator, machine_id: str) -> None:
+        super().__init__(coordinator, machine_id, "price_control")
+
+    @property
+    def is_on(self) -> bool:
+        """Enabled?"""
+        return bool(self.coordinator.machine_options(self.machine_id)[CONF_PRICE_ENABLED])
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Enable."""
+        self.coordinator.async_update_machine_options(self.machine_id, {CONF_PRICE_ENABLED: True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Disable."""
+        self.coordinator.async_update_machine_options(self.machine_id, {CONF_PRICE_ENABLED: False})
+
+
+class FahPriceAllSwitch(FahAccountEntity, SwitchEntity):
+    """One price setting for every machine, or one per machine."""
+
+    _attr_translation_key = "price_all"
+    _attr_icon = "mdi:monitor-multiple"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: FahAccountCoordinator) -> None:
+        super().__init__(coordinator, "price_all")
+
+    @property
+    def is_on(self) -> bool:
+        """Shared?"""
+        return self.coordinator.price_all
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Share."""
+        self.coordinator.async_set_price_all(True)
+        self.coordinator.async_update_listeners()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Per machine."""
+        self.coordinator.async_set_price_all(False)
+        self.coordinator.async_update_listeners()
 
 
 class FahGroupSwitch(FahMachineEntity, SwitchEntity):

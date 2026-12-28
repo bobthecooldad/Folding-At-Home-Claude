@@ -17,7 +17,7 @@ from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import MACHINE_STATUSES, SOLAR_STATUSES, STATUS_OFFLINE
+from .const import MACHINE_STATUSES, PRICE_STATUSES, SOLAR_STATUSES, STATUS_OFFLINE
 from .coordinator import FahAccountCoordinator, FahConfigEntry
 from .entity import FahAccountEntity, FahMachineEntity
 from .model import MachineView, UnitView, parse_time
@@ -168,6 +168,15 @@ MACHINE_SENSORS: tuple[FahSensorDescription, ...] = (
         options=SOLAR_STATUSES,
         value_fn=lambda c, m, v: c.solar_status(m),
         attr_fn=lambda c, m, v: c.solar_attributes(m),
+        local=True,
+    ),
+    FahSensorDescription(
+        key="price_status",
+        translation_key="price_status",
+        device_class=SensorDeviceClass.ENUM,
+        options=PRICE_STATUSES,
+        value_fn=lambda c, m, v: c.price_status(m),
+        attr_fn=lambda c, m, v: c.price_attributes(m),
         local=True,
     ),
     FahSensorDescription(

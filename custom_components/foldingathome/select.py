@@ -9,8 +9,10 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import (
     CLIENT_STATES,
+    CONF_PRICE_MODE,
     CONF_SOLAR_STOP_ACTION,
     KNOWN_CAUSES,
+    PRICE_MODES,
     STATE_FINISH,
     STATE_FOLD,
     STATE_PAUSE,
@@ -35,7 +37,13 @@ async def async_setup_entry(
 
     @callback
     def add_machine(mid: str) -> None:
-        async_add_entities([FahModeSelect(coordinator, mid), FahSolarStopActionSelect(coordinator, mid)])
+        async_add_entities(
+            [
+                FahModeSelect(coordinator, mid),
+                FahSolarStopActionSelect(coordinator, mid),
+                FahPriceModeSelect(coordinator, mid),
+            ]
+        )
 
     coordinator.register_machine_adder(add_machine)
 
@@ -107,3 +115,24 @@ class FahSolarStopActionSelect(FahMachineEntity, SelectEntity):
     async def async_select_option(self, option: str) -> None:
         """Save option (no reload)."""
         self.coordinator.async_update_machine_options(self.machine_id, {CONF_SOLAR_STOP_ACTION: option})
+
+
+class FahPriceModeSelect(FahMachineEntity, SelectEntity):
+    """What to do with a work unit once the price is no longer cheap."""
+
+    _attr_translation_key = "price_mode"
+    _attr_options = PRICE_MODES
+    _attr_entity_category = EntityCategory.CONFIG
+    _local = True
+
+    def __init__(self, coordinator: FahAccountCoordinator, machine_id: str) -> None:
+        super().__init__(coordinator, machine_id, "price_mode")
+
+    @property
+    def current_option(self) -> str:
+        """Current option."""
+        return self.coordinator.machine_options(self.machine_id)[CONF_PRICE_MODE]
+
+    async def async_select_option(self, option: str) -> None:
+        """Save option (no reload)."""
+        self.coordinator.async_update_machine_options(self.machine_id, {CONF_PRICE_MODE: option})

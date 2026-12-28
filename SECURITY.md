@@ -1,6 +1,6 @@
 # Security review
 
-Scope: `custom_components/foldingathome` v1.3.1 and `tools/fah_account_check.py`. Reviewed on 2026-10-25 by reading the code, running the bandit scanner, and running the test suite (41 tests, including hostile-input cases).
+Scope: `custom_components/foldingathome` v1.4.0 and `tools/fah_account_check.py`. Reviewed on 2026-12-28 by reading the code, running the bandit scanner, and running the test suite (52 tests, including hostile-input cases). Price control adds no network connections: it only reads Home Assistant entities you choose and sends commands over the existing encrypted session.
 
 ## Network exposure
 
@@ -16,7 +16,7 @@ Nothing on your LAN is contacted. The machines also only make outbound connectio
 
 ## Who can control your machines
 
-* **Through the node:** every message to or from a machine is AES-256 encrypted with a session key that only the machine and the holder of your account key know. The node relays the messages but can't read or forge them.
+* **Through the node:** every message to or from a machine is AES-256 encrypted with a session key that only the machine and the holder of your account key know. The node relays the messages but can't read them or write new ones. The protocol (F@h's, not this integration's) encrypts with AES-CBC without a message authentication code, so a hostile node could still try to corrupt messages in transit.
 * **Machine announcements** (`connect`) are accepted only when the machine's RSA signature is valid and the message names your account id. Forged ones, and ones for other accounts, are logged and ignored (tested).
 * **Account broadcasts** are acted on only if they carry a valid signature from your account key, and all they can trigger is an account refresh.
 * **Replays** are blocked: each message IV may be used only once, and messages must carry this session's id.
@@ -30,8 +30,8 @@ Nothing on your LAN is contacted. The machines also only make outbound connectio
 |---|---|
 | Account **passphrase** | Never stored. Used once (in memory) to derive the login hash and unlock the account key. |
 | **Account private key** + **API session id** | Stored in the config entry (`/config/.storage/core.config_entries`), the same as the web app keeps them in browser storage. They are never logged, never placed in entity states or attributes, and redacted from diagnostics (tested). |
-| **Passkey** | Stored only in your F@h account (and on the machines). It can't be set through an entity or action, so it never lands in HA's history database (tested). |
-| Login hash | Sent to `api.foldingathome.org` only, over HTTPS. This is the F@h API's own scheme. |
+| **Passkey** | Stored in your F@h account, on the machines, and in the config entry (`.storage`) with the other cached account settings, so they survive an API outage. It can't be set through an entity or action, so it never lands in HA's history database (tested), and it is redacted from diagnostics. |
+| Login hash | Sent to `api.foldingathome.org` only, over HTTPS, in the request address. This is the F@h API's own scheme. |
 
 The key and session in `.storage` are as sensitive as being logged in to app.foldingathome.org. Anyone holding them can control your machines and change account settings. So:
 

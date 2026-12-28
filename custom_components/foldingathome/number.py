@@ -16,6 +16,8 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import (
+    CONF_PRICE_BELOW,
+    CONF_PRICE_MAX,
     CONF_SOLAR_FINISH_ABOVE,
     CONF_SOLAR_MAX_IMPORT_W,
     CONF_SOLAR_MIN_SOC,
@@ -36,7 +38,7 @@ PARALLEL_UPDATES = 1
 
 @dataclass(frozen=True, kw_only=True)
 class FahSolarNumberDescription(NumberEntityDescription):
-    """Solar threshold stored in options."""
+    """Solar or price threshold stored in options."""
 
 
 SOLAR_NUMBERS = (
@@ -122,6 +124,26 @@ SOLAR_NUMBERS = (
         native_max_value=20000,
         native_step=10,
         mode=NumberMode.BOX,
+    ),
+    FahSolarNumberDescription(
+        key=CONF_PRICE_BELOW,
+        translation_key="price_below",
+        native_unit_of_measurement="p/kWh",
+        native_min_value=-100,
+        native_max_value=100,
+        native_step=0.1,
+        mode=NumberMode.BOX,
+        icon="mdi:currency-gbp",
+    ),
+    FahSolarNumberDescription(
+        key=CONF_PRICE_MAX,
+        translation_key="price_max",
+        native_unit_of_measurement="p/kWh",
+        native_min_value=0,
+        native_max_value=200,
+        native_step=0.1,
+        mode=NumberMode.BOX,
+        icon="mdi:currency-gbp",
     ),
 )
 

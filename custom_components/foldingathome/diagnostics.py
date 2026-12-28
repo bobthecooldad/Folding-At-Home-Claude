@@ -34,6 +34,7 @@ async def async_get_config_entry_diagnostics(
             "projects": ctx.tracker.project_count,
             "wus": ctx.tracker.wu_count,
             "solar_status": c.solar_status(mid),
+            "price_status": c.price_status(mid),
         }
     return {
         "options": async_redact_data(dict(entry.options), TO_REDACT),

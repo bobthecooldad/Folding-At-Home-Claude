@@ -48,12 +48,19 @@ def test_pause_when_there_is_time_to_spare():
 
 def test_finish_only_when_the_timeout_needs_it():
     assert decide(NOW, 20, [_job(2, timeout_h=2.5)], [], _cfg()).command == "finish"
-    assert decide(NOW, 20, [_job(2, timeout_h=3)], [], _cfg()).command == "pause"
+    assert decide(NOW, 20, [_job(2, timeout_h=8)], [], _cfg()).command == "pause"
+    # no published prices: keep 4 h spare in case a peak over the limit comes
+    assert decide(NOW, 20, [_job(2, timeout_h=6)], [], _cfg()).command == "finish"
+    assert decide(NOW, 20, [_job(2, timeout_h=6)], [], _cfg(max_price=0)).command == "pause"
     # timeout already unreachable: aim for the deadline instead
     d = decide(NOW, 20, [_job(2, timeout_h=1, deadline_h=2.5)], [], _cfg())
     assert d.command == "finish" and "deadline" in d.reason
     d = decide(NOW, 20, [_job(5, timeout_h=1, deadline_h=2)], [], _cfg())
     assert d.command == "pause" and "deadline" in d.reason
+
+
+def test_inside_the_margin_still_runs():
+    assert decide(NOW, 20, [_job(2, timeout_h=2.2)], [], _cfg()).command == "finish"
 
 
 def test_price_limit_wins_over_timeout():
@@ -92,6 +99,8 @@ def test_started_finish_is_not_interrupted_unless_dearer():
 def test_units_and_rates():
     assert price_pence("-0.0123", "GBP/kWh") == -1.23
     assert price_pence("4.5", "p/kWh") == 4.5
+    assert price_pence("4.5", "ct/kWh") == 4.5
+    assert price_pence("-20", "EUR/MWh") == -2
     assert price_pence("unavailable", "GBP/kWh") is None
     slots = parse_rates(
         [
@@ -158,9 +167,31 @@ async def test_price_control_end_to_end(hass: HomeAssistant, cloud: MockCloud) -
         blocking=True,
     )
     await _wait(lambda: rig1.state["groups"][""]["config"]["finish"] is True)
+    # the real client's "finish" leaves a paused machine paused: it must resume
+    assert rig1.state["groups"][""]["config"]["paused"] is False
 
     await hass.services.async_call(
         "switch", "turn_off", {"entity_id": _eid(hass, "switch", f"{rig2.id}_price_control")}, blocking=True
     )
     await hass.async_block_till_done()
     assert hass.states.get(status).state == "disabled"
+
+
+async def test_upload_is_not_cut_off_and_stale_price_ignored(
+    hass: HomeAssistant, cloud: MockCloud
+) -> None:
+    rig1, rig2 = list(cloud.machines.values())
+    for unit in rig1.state["units"]:
+        unit["state"] = "UPLOAD"
+    old = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=3)).isoformat()
+    hass.states.async_set("sensor.rate", "0.20", {"unit_of_measurement": "GBP/kWh"})
+    hass.states.async_set("sensor.old", "-0.1", {"unit_of_measurement": "GBP/kWh", "end": old})
+    entry = await _login(hass)
+    await _wait(lambda: rig1.sessions and rig2.sessions)
+    await hass.async_block_till_done()
+    coord = entry.runtime_data
+    coord.async_update_machine_options(rig1.id, {"price_enabled": True, "price_entity": "sensor.rate"})
+    coord.async_update_machine_options(rig2.id, {"price_enabled": True, "price_entity": "sensor.old"})
+    await hass.async_block_till_done()
+    assert rig1.state["groups"][""]["config"]["paused"] is False  # still uploading
+    assert coord.price_status(rig2.id) == "price_unavailable"  # not "negative"

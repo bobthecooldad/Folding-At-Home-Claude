@@ -18,7 +18,7 @@
  * and GPUs appear by themselves. Live values come from normal HA states.
  */
 
-const CARD_VERSION = "1.3.1";
+const CARD_VERSION = "1.4.0";
 
 const COLORS = {
   green: "var(--success-color, #43a047)",

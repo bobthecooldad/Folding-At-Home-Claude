@@ -73,7 +73,7 @@ from .const import (
     STATUS_WAITING,
     STORAGE_VERSION,
 )
-from .model import MachineView, build_machine
+from .model import MachineView, build_machine, parse_time
 from .price import (
     Job,
     PriceController,
@@ -98,7 +98,13 @@ _LOGGER = logging.getLogger(__name__)
 
 PUSH_DEBOUNCE = 2.0
 ETA_STORE_KEY = "_price_eta"
-UNFINISHED_STATES = {"ASSIGN", "DOWNLOAD", "CORE", "RUN", "FINISH", "PAUSE", "WAIT"}
+# Client unit states that still need computing. Not ASSIGN: nothing is lost by
+# pausing a unit that is still being assigned
+UNFINISHED_STATES = {"DOWNLOAD", "CORE", "RUN"}
+# A pause also blocks uploads: wait this long for one before pausing anyway
+UPLOAD_GRACE_S = 15 * 60
+# How far past its "end" a price is still believed
+STALE_PRICE = dt.timedelta(hours=1)
 SOLAR_TICK = dt.timedelta(seconds=30)
 
 type FahConfigEntry = ConfigEntry[FahAccountCoordinator]
@@ -989,6 +995,12 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         state = self.hass.states.get(opts[CONF_PRICE_ENTITY])
         if state is None:
             return None
+        # A rate that ended long ago means the price integration has stopped
+        end = state.attributes.get("end")
+        if isinstance(end, str):
+            end = parse_time(end)
+        if isinstance(end, dt.datetime) and end.tzinfo and dt.datetime.now(dt.UTC) > end + STALE_PRICE:
+            return None
         return price_pence(state.state, state.attributes.get("unit_of_measurement"))
 
     def _price_jobs(self, view: MachineView) -> list[Job]:
@@ -996,7 +1008,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         seen: dict[str, list[float]] = self._stored.setdefault(ETA_STORE_KEY, {})
         jobs = []
         for unit in view.units:
-            if unit.state not in UNFINISHED_STATES or unit.progress >= 100:
+            if unit.raw.get("state") not in UNFINISHED_STATES or unit.progress >= 100:
                 continue
             running = unit.state in ("RUN", "FINISH")
             if running and unit.eta_seconds:
@@ -1027,7 +1039,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         if ctx is None or ctx.price is None:
             return
         controller = ctx.price
-        if not ctx.machine.connected or not ctx.machine.state:
+        if not ctx.machine.ready or not ctx.machine.state:
             controller.command = None  # decide afresh when it comes back
             return
         opts = self.machine_options(machine_id)
@@ -1058,8 +1070,18 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             # Spare solar power costs nothing: solar control keeps the machine
             controller.command = None
         elif decision.command != controller.command:
-            await self._async_price_act(ctx, controller, decision, view.status)
+            if decision.command != STATE_PAUSE or not self._upload_pending(controller, view):
+                await self._async_price_act(ctx, controller, decision, view.status)
         self.async_update_listeners()
+
+    def _upload_pending(self, controller: PriceController, view: MachineView) -> bool:
+        """Hold a pause back while finished work is still being sent."""
+        if not any(u.raw.get("state") == "UPLOAD" for u in view.units):
+            controller.upload_since = None
+            return False
+        if controller.upload_since is None:
+            controller.upload_since = monotonic()
+        return monotonic() - controller.upload_since < UPLOAD_GRACE_S
 
     async def _async_price_act(
         self, ctx: MachineContext, controller: PriceController, decision: Any, status: str
@@ -1073,7 +1095,10 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         )
         if not skip:
             try:
-                await ctx.machine.set_state(command)
+                if command == STATE_FINISH:
+                    await ctx.machine.resume_to_finish()
+                else:
+                    await ctx.machine.set_state(command)
             except FahConnectionError as err:
                 _LOGGER.warning("Price control could not reach %s: %s", name, err)
                 return  # retried on the next tick

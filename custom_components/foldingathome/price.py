@@ -11,6 +11,7 @@ Pure logic, no Home Assistant imports. Prices are in pence per kWh.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +29,9 @@ CHUNK = dt.timedelta(minutes=30)
 ASSUMED_UNIT_S = 6 * 3600
 # A unit this close to done is finished rather than left half way
 NEARLY_DONE_S = 10 * 60
+# Spare time kept when prices are not published up to the limit: a peak above
+# the price limit could otherwise arrive just as the unit has to run
+UNPUBLISHED_PAD = dt.timedelta(hours=4)
 
 
 @dataclass(frozen=True)
@@ -72,8 +76,12 @@ def price_pence(value: Any, unit: str | None) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(number):
+        return None
     unit = (unit or "").strip().lower()
-    if unit.startswith(("p/", "pence")) or unit == "p":
+    if unit.endswith("/mwh"):
+        number /= 1000
+    if unit.startswith(("p/", "pence", "c/", "ct/", "cent", "øre/", "öre/")) or unit == "p":
         return number
     return number * 100
 
@@ -130,15 +138,25 @@ def run_now(
     deadline (base credit). Within that window the cheapest time is used, and
     among equal prices the latest, so a negative price has a chance to come.
     """
+    slots = [s for s in slots if s.end > now]
     for label, limit in (("timeout", job.timeout), ("deadline", job.deadline)):
         if limit is None:
             continue
-        chunks = [
-            c
-            for c in _chunks(now, limit - dt.timedelta(seconds=settings.margin_s), price, slots)
-            if settings.max_price <= 0 or c[2] <= settings.max_price
-        ]
+        def usable(until: dt.datetime) -> list[tuple[dt.datetime, float, float]]:
+            return [
+                c
+                for c in _chunks(now, until, price, slots)
+                if settings.max_price <= 0 or c[2] <= settings.max_price
+            ]
+
+        until = limit - dt.timedelta(seconds=settings.margin_s)
+        if settings.max_price > 0 and not any(s.end >= until for s in slots):
+            until -= UNPUBLISHED_PAD
+        chunks = usable(until)
         if sum(c[1] for c in chunks) < job.remaining_s:
+            # Inside the safety margin but still possible: don't give up on it
+            if sum(c[1] for c in usable(limit)) >= job.remaining_s:
+                return f"last chance to meet the {label}"
             continue
         needed = job.remaining_s
         for start, seconds, _cost in sorted(chunks, key=lambda c: (c[2], -c[0].timestamp())):
@@ -191,6 +209,7 @@ class PriceController:
         self.reason = ""
         self.price: float | None = None
         self.committed: float | None = None  # price a finish was started at
+        self.upload_since: float | None = None
 
     def update(self, decision: Decision, price: float | None, mode: str, max_price: float) -> Decision:
         """Keep a started finish going unless it gets more expensive.

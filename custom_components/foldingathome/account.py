@@ -354,6 +354,16 @@ class FahMachine:
             fields["group"] = group
         await self.send_command("state", **fields)
 
+    async def resume_to_finish(self) -> None:
+        """Run the current work units, taking no new ones, even if paused.
+
+        The client's "finish" state does not unpause a paused group, so both
+        flags are set together through the group config.
+        """
+        groups = {g: {"paused": False, "finish": True} for g in self.groups}
+        if groups:
+            await self.send_command("config", config={"groups": groups})
+
     async def configure_global(self, **values: Any) -> None:
         """user / team / passkey / cause."""
         allowed = {"user", "team", "passkey", "cause"}

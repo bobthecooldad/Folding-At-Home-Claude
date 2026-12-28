@@ -12,6 +12,61 @@ A custom integration that controls your **Folding@home v8 machines through your 
 * **Impact statistics:** work units per research topic (Cancer research, Alzheimer's research, Plants & crops, …) over any time window, as sensors with long-term statistics and on the dashboard.
 * **Solar control per machine:** folds on spare power and finishes or pauses when it runs out. It uses hysteresis and delays, has optional battery and grid-import guards, and a priority per machine so your powerful machines start first and machines switch one at a time.
 
+## Setup
+
+### 1. Check you have what you need
+
+* Folding@home client **v8.3+** on each machine (tested against the 8.5 protocol).
+* Each machine **linked to your F@h account**, i.e. it shows up when you log in at app.foldingathome.org. To link a new machine, open its local web control (or app.foldingathome.org on that machine) while logged in. It links automatically. You can also start the client with your account token (*Account settings → Token*).
+* An account **passphrase**. If you only ever signed in with Google or GitHub, set a passphrase in the web app first.
+* Home Assistant **2025.2** or newer, with internet access (2026.3+ to show the integration's icon).
+
+Nothing has to be changed on the machines: no `config.xml` edits, open ports or fixed IPs.
+
+### 2. Install the integration
+
+**HACS (recommended):**
+
+1. In Home Assistant open **HACS**, then the **⋮** menu (top right), then **Custom repositories**.
+2. Repository: `https://github.com/bobthecooldad/Folding-At-Home-Claude`, Type: **Integration**, then **Add**.
+3. Search HACS for **Folding@home**, open it, click **Download**, then **Download** again.
+4. **Settings → System → Restart Home Assistant.**
+
+**Manual:** copy `custom_components/foldingathome` into `/config/custom_components/` (e.g. with the Samba share or Studio Code Server add-on) and restart HA.
+
+### 3. Sign in
+
+*Settings → Devices & services → Add integration → Folding@home*, then enter your account email and passphrase. You get one *Folding@home account* device plus one device per machine.
+
+### 4. Add the dashboard card
+
+Edit a dashboard, choose **Add card** and search for **Folding@home**. If it isn't listed, refresh the browser (on the phone app: close and reopen it).
+
+### 5. Negative price control (optional)
+
+1. Install an integration that gives the current electricity price. For Octopus that is [HomeAssistant-OctopusEnergy](https://github.com/BottlecapDave/HomeAssistant-OctopusEnergy) (also in HACS).
+2. Open *Settings → Devices & services → Folding@home → Configure → Electricity price control* and pick a computer.
+3. Turn on **Enable price control**.
+4. **Current price sensor:** pick your own. With Octopus it looks like `sensor.octopus_energy_electricity_<serial>_<mpan>_current_rate`. Use the import meter, not the export one.
+5. **Upcoming rates** (recommended): pick `event.octopus_energy_electricity_<serial>_<mpan>_current_day_rates` and `…_next_day_rates`.
+6. Tick **Apply to all machines** if you want the same on every computer, then submit.
+
+The **Negative price** box on the card then shows the live price and what each computer is doing, and lets you turn it on or off. [Details and settings](#negative-price-control).
+
+### 6. Solar control (optional)
+
+*Configure → Solar control*. See [Solar control](#solar-control-no-export-systems).
+
+### Updating
+
+Update in HACS, then restart Home Assistant. Your sign-in and settings are kept. Price control is off until you turn it on.
+
+### If something goes wrong
+
+If the session expires or you change the passphrase, HA shows a **Re-authenticate** prompt. Machines keep working in the meantime, because control goes through the node using the stored key.
+
+Optional check from any PC: `tools/fah_account_check.py --email you@example.com` logs in, lists your machines with their status, and can send one test command (`--command pause --machine rig-1`). It's read-only unless you pass `--command`, and it never prints secrets. See also [Troubleshooting](#troubleshooting).
+
 ## How it connects
 
 ```
@@ -27,33 +82,7 @@ This is the web app's own protocol, re-implemented from the open-source web clie
 2. HA connects to your account's node and signs in with the account key.
 3. Each machine sends its own AES-256 session key, encrypted to your account key. All traffic with that machine is encrypted with it, and the node can't read it.
 
-The config entry keeps the unlocked account key and the API session, just like the browser keeps them in local storage. Treat your HA backups accordingly.
-
-## Requirements
-
-* Folding@home client **v8.3+** on each machine (tested against the 8.5 protocol).
-* Each machine **linked to your F@h account**, i.e. it shows up when you log in at app.foldingathome.org. To link a new machine, open its local web control (or app.foldingathome.org on that machine) while logged in. It links automatically. You can also start the client with your account token (*Account settings → Token*).
-* An account **passphrase**. If you only ever signed in with Google or GitHub, set a passphrase in the web app first.
-* Home Assistant **2025.2** or newer, with internet access (2026.3+ to show the integration's icon).
-
-Nothing has to be changed on the machines: no `config.xml` edits, open ports or fixed IPs.
-
-## Install
-
-**HACS (recommended):**
-
-1. In Home Assistant open **HACS**, then the **⋮** menu (top right), then **Custom repositories**.
-2. Repository: `https://github.com/bobthecooldad/Folding-At-Home-Claude`, Type: **Integration**, then **Add**.
-3. Search HACS for **Folding@home**, open it, click **Download**, then **Download** again.
-4. **Settings → System → Restart Home Assistant.**
-
-**Manual:** copy `custom_components/foldingathome` into `/config/custom_components/` (e.g. with the Samba share or Studio Code Server add-on) and restart HA.
-
-Then go to *Settings → Devices & services → Add integration → Folding@home*, enter the account email and passphrase, and you're done. You get one *Folding@home account* device plus one device per machine.
-
-If the session ever expires or you change the passphrase, HA shows a **Re-authenticate** prompt. Machines keep working in the meantime, because control goes through the node using the stored key.
-
-Optional check from any PC: `tools/fah_account_check.py --email you@example.com` logs in, lists your machines with their status, and can send one test command (`--command pause --machine rig-1`). It's read-only unless you pass `--command`, and it never prints secrets.
+The config entry keeps the unlocked account key, the API session and a copy of your account settings (including the passkey), much as the browser keeps them in local storage. Treat your HA backups accordingly.
 
 ## User, team and passkey
 
@@ -117,9 +146,9 @@ Without a battery, use PV power minus house load, or a forecast sensor minus loa
 | Never finish above | default 30 p/kWh, 0 = no limit |
 | Safety margin | default 30 min before the timeout or deadline |
 
-While the price is below your level the machine folds. Once it is not, **Smart** pauses the work unit, which keeps its progress, and takes no new work. It finishes the unit only when that is needed to make its **timeout** (after which F@h gives it to someone else and the bonus is lost), and picks the cheapest time left to do it. If the timeout can't be met it aims for the deadline. With no upcoming rates it waits until the last safe moment, because it can't know what later prices will be. A unit with under 10 minutes left is just finished.
+While the price is below your level the machine folds. Once it is not, **Smart** pauses the work unit, which keeps its progress, and takes no new work. It finishes the unit only when that is needed to make its **timeout** (after which F@h gives it to someone else and the bonus is lost), and picks the cheapest time left to do it. If the timeout can't be met it aims for the deadline. With no upcoming rates it finishes with about 4 hours to spare (when a price limit is set), because a peak above the limit could otherwise arrive at the last moment. Adding the upcoming rates gives noticeably cheaper results. A unit with under 10 minutes left is just finished.
 
-Notes: a pause takes the machine back to the unit's last checkpoint when it resumes. The ETA is remembered from when the unit was last running; if it was never seen running, 6 hours for a whole unit is assumed. If the price sensor becomes unavailable the machine pauses. A manual Fold or Pause holds until the next price decision. Turning price control off leaves the machine as it is. With solar control also on, solar keeps the machine folding while there is surplus, and a negative price keeps it folding when the sun fades.
+Notes: a pause takes the machine back to the unit's last checkpoint when it resumes. The ETA is remembered from when the unit was last running; if it was never seen running, 6 hours for a whole unit is assumed. If the price sensor becomes unavailable the machine pauses. A manual Fold or Pause holds until the next price decision. Price control applies to the whole machine, so it also resumes a resource group you had paused. Pausing costs some of the quick-return bonus even when the timeout is met. A pause is held back for up to 15 minutes while finished work is uploading. A price whose `end` time is over an hour old counts as unavailable. Turning price control off leaves the machine as it is. With solar control also on, solar keeps the machine folding while there is surplus, and a negative price keeps it folding when the sun fades.
 
 Each decision fires a `foldingathome_price_action` event (`device`, `command`, `price_p`, `reason`).
 

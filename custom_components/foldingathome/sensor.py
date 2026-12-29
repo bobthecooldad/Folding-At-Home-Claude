@@ -498,7 +498,7 @@ class FahSlotSensor(FahMachineEntity, SensorEntity):
     _unrecorded_attributes = frozenset(
         {
             "unit_id", "group", "slot", "status", "project", "prcg", "progress", "ppd", "eta",
-            "cpus", "gpus", "core", "base_credit", "assigned", "timeout", "deadline", "pause_reason",
+            "eta_seconds", "eta_source", "cpus", "gpus", "core", "base_credit", "assigned", "timeout", "deadline", "pause_reason",
         }
     )
 
@@ -535,6 +535,9 @@ class FahSlotSensor(FahMachineEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Full unit details on the progress sensor."""
+        if self.entity_description.key == "eta":
+            unit = self._unit
+            return {"eta_source": unit.eta_source} if unit else None
         if self.entity_description.key != "progress":
             return None
         unit = self._unit

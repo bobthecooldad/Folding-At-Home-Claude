@@ -2,7 +2,9 @@
 
 
 from custom_components.foldingathome.account import apply_update, redact
-from custom_components.foldingathome.model import build_machine, parse_eta
+from copy import deepcopy
+
+from custom_components.foldingathome.model import WorkUnitEtaTracker, build_machine, parse_eta
 from custom_components.foldingathome.projects import ProjectTracker
 from custom_components.foldingathome.solar import (
     SolarLogic,
@@ -258,3 +260,74 @@ def test_unpublished_projects_and_recent_strings():
     assert len(t2.recent_since(now - dt.timedelta(hours=1))) == 1
     assert len(t2.recent_since(now - dt.timedelta(hours=4))) == 2
     assert all(v[0].endswith("+00:00") for v in t2.recent.values())
+
+def test_work_units_estimate_independent_gpu_etas():
+    state = make_state()
+    gpu1 = state["units"][1]
+    gpu1.pop("eta")
+    gpu1["wu_progress"] = 0.2
+    gpu2 = deepcopy(gpu1)
+    gpu2["id"] = "unit-gpu-slow"
+    gpu2["gpus"] = ["gpu:02:00:00"]
+    state["units"].append(gpu2)
+    tracker = WorkUnitEtaTracker()
+
+    def sample(now):
+        return {u.id: u for u in tracker.update(build_machine(state), now).units}
+
+    first = sample(0)
+    assert first["unit-gpu"].eta_seconds is None
+    assert first["unit-gpu-slow"].eta_seconds is None
+    assert first["unit-cpu"].eta_seconds == 4800
+    assert first["unit-cpu"].eta_source == "client"
+    gpu1["wu_progress"] = 0.3
+    gpu2["wu_progress"] = 0.22
+    seen = sample(60)
+    assert seen["unit-gpu"].eta_seconds == 420
+    assert seen["unit-gpu-slow"].eta_seconds == 2340
+    assert seen["unit-gpu"].eta_source == "estimated"
+    assert seen["unit-gpu-slow"].eta_source == "estimated"
+
+    # Pausing the whole machine must not inflate either WU's estimate.
+    state["groups"][""]["config"]["paused"] = True
+    assert sample(61)["unit-gpu"].eta_seconds == 420
+    assert sample(1000)["unit-gpu-slow"].eta_seconds == 2340
+    state["groups"][""]["config"]["paused"] = False
+    sample(1001)
+    gpu1["wu_progress"] = 0.4
+    gpu2["wu_progress"] = 0.24
+    seen = sample(1061)
+    assert seen["unit-gpu"].eta_seconds == 360
+    assert seen["unit-gpu-slow"].eta_seconds == 2280
+
+    # A same-WU checkpoint rollback should increase, not discard, its ETA.
+    gpu1["wu_progress"] = 0.35
+    assert sample(1090)["unit-gpu"].eta_seconds == 390
+
+    # A different WU on the same GPU has no known speed yet.
+    gpu2["id"] = "new-work-unit"
+    gpu2["wu_progress"] = 0
+    assert sample(1100)["new-work-unit"].eta_seconds is None
+
+
+def test_eta_ignores_offline_time_and_duplicate_progress():
+    state = make_state()
+    gpu = state["units"][1]
+    gpu.pop("eta")
+    gpu["wu_progress"] = 0.2
+    tracker = WorkUnitEtaTracker()
+
+    def sample(now):
+        return tracker.update(build_machine(state), now).units[1]
+
+    assert sample(0).eta_seconds is None
+    assert sample(30).eta_seconds is None   # unchanged progress is not an estimate
+    gpu["wu_progress"] = 0.3
+    assert sample(60).eta_seconds == 420
+    tracker.suspend()
+    gpu["wu_progress"] = 0.4
+    assert sample(3600).eta_seconds == 360
+    # The same timestamp cannot create an infinite speed.
+    assert sample(3600).eta_seconds == 360
+    gpu["wu_progress"] = 0.5
+    assert sample(3660).eta_seconds == 300

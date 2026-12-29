@@ -170,7 +170,8 @@ def _chunks(
 
 
 def cheapest_block(
-    chunks: list[tuple[dt.datetime, float, float]], needed: float, below: float
+    chunks: list[tuple[dt.datetime, float, float]], needed: float, below: float,
+    *, contiguous: bool = False,
 ) -> tuple[int | None, float, float]:
     """(start index, its cost, cost of starting with the first chunk).
 
@@ -178,15 +179,18 @@ def cheapest_block(
     stopped and started. Cheap chunks (under ``below``) before it are folded
     anyway, so they shorten it. Index None = those alone are enough. Among
     equal costs the latest block wins, so a negative price has a chance.
+    With contiguous=True, gaps in wall-clock time break the paid block;
+    an infinite cost means no such block can finish the work in time.
     """
     secs, cost = [0.0], [0.0]
     for _start, seconds, price in chunks:
         secs.append(secs[-1] + seconds)
         cost.append(cost[-1] + seconds * price)
     best: tuple[int | None, float] | None = None
-    first = cheap_secs = cheap_cost = 0.0
+    first = math.inf if contiguous else 0.0
+    cheap_secs = cheap_cost = 0.0
     end = 0
-    for i, (_start, seconds, price) in enumerate(chunks):
+    for i, (start, seconds, price) in enumerate(chunks):
         left = needed - cheap_secs
         if left <= 0:
             if best is None or cheap_cost <= best[1] + 1e-6:
@@ -198,15 +202,18 @@ def cheapest_block(
         if end == len(chunks):
             break
         total = cheap_cost + cost[end] - cost[i] + (left - (secs[end] - secs[i])) * chunks[end][2]
-        if i == 0:
-            first = total
-        if best is None or total <= best[1] + 1e-6:
-            best = (i, total)
+        # Filtering out over-cap chunks leaves gaps. The prefix duration
+        # is less than the elapsed wall-clock time if this block crosses one.
+        if not contiguous or start + dt.timedelta(seconds=secs[end] - secs[i]) == chunks[end][0]:
+            if i == 0:
+                first = total
+            if best is None or total <= best[1] + 1e-6:
+                best = (i, total)
         if price < below:
             cheap_secs += seconds
             cheap_cost += seconds * price
     if best is None:  # only the cheap time plus nothing else fits
-        return None, cheap_cost, first
+        return None, math.inf if contiguous else cheap_cost, first
     return best[0], best[1], first
 
 
@@ -247,7 +254,13 @@ def run_now(
                 if sum(c[1] for c in usable(limit)) >= job.remaining_s:
                     return f"last chance to meet the {label}", now
                 continue
-            index, best, first = cheapest_block(chunks, job.remaining_s, settings.below)
+            # Prefer one uninterrupted paid run, even if split cheap slots
+            # would cost less. Only split if needed to meet this time limit.
+            index, best, first = cheapest_block(
+                chunks, job.remaining_s, settings.below, contiguous=True
+            )
+            if math.isinf(best):
+                index, best, first = cheapest_block(chunks, job.remaining_s, settings.below)
             if index is None:
                 return None, None
             starts_now = chunks[index][0] == now
@@ -365,7 +378,7 @@ def remaining_seconds(
         return float(eta_s)
     left = max(0.0, 100.0 - progress)
     if seen and seen[1] < 100:
-        return seen[0] * min(1.0, left / (100.0 - seen[1]))
+        return seen[0] * left / (100.0 - seen[1])
     if eta_s:
         return float(eta_s)
     return ASSUMED_UNIT_S * left / 100.0

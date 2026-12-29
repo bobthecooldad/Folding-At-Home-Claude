@@ -6,6 +6,7 @@ Pure functions, no Home Assistant imports, so they are easy to test.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,7 +39,7 @@ def parse_time(value: Any) -> dt.datetime | None:
 def parse_eta(value: Any) -> int | None:
     """Parse ``2h 13m`` / ``2 hours 13 mins`` / int seconds into seconds."""
     if isinstance(value, (int, float)):
-        return int(value)
+        return int(value) if math.isfinite(value) else None
     if not isinstance(value, str) or not value:
         return None
     parts = _ETA_RE.findall(value)
@@ -81,6 +82,7 @@ class UnitView:
     timeout: dt.datetime | None
     pause_reason: str | None
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
+    eta_source: str | None = None
 
     @property
     def prcg(self) -> str:
@@ -101,6 +103,8 @@ class UnitView:
             "progress": round(self.progress, 2),
             "ppd": self.ppd,
             "eta": self.eta,
+            "eta_seconds": self.eta_seconds,
+            "eta_source": self.eta_source,
             "cpus": self.cpus,
             "gpus": self.gpus,
             "core": self.core,
@@ -223,6 +227,9 @@ def build_unit(state: dict[str, Any], unit: dict[str, Any], now: dt.datetime) ->
             timeout = assign_time + dt.timedelta(seconds=assignment["timeout"])
     slot, slot_name = unit_slot(state, unit)
     eta = unit.get("eta")
+    eta_seconds = parse_eta(eta)
+    if eta_seconds is not None and eta_seconds <= 0:
+        eta_seconds = None
     core = (assignment.get("core") or {}).get("type")
     return UnitView(
         id=str(unit.get("id", "")),
@@ -237,7 +244,7 @@ def build_unit(state: dict[str, Any], unit: dict[str, Any], now: dt.datetime) ->
         gen=wu.get("gen"),
         progress=float(progress) * 100.0,
         ppd=int(unit.get("ppd", 0) or 0),
-        eta_seconds=parse_eta(eta),
+        eta_seconds=eta_seconds,
         eta=eta if isinstance(eta, str) else None,
         cpus=int(unit.get("cpus", 0) or 0),
         gpus=unit_gpus(unit),
@@ -248,6 +255,7 @@ def build_unit(state: dict[str, Any], unit: dict[str, Any], now: dt.datetime) ->
         timeout=timeout,
         pause_reason=pause_reason,
         raw=unit,
+        eta_source="client" if eta_seconds is not None else None,
     )
 
 
@@ -301,6 +309,96 @@ class MachineView:
     def max_progress(self) -> float:
         """Highest progress of a running unit (for smart solar stop)."""
         return max((u.progress for u in self.running_units), default=0.0)
+
+
+# Keep an estimate based only on observed active progress. The first useful
+# sample needs a little time, because progress can arrive in whole frames.
+ETA_MIN_SAMPLE_S = 30
+ETA_MIN_ADVANCE_PCT = 0.01
+ETA_MAX_SAMPLE_GAP_S = 180
+
+
+@dataclass
+class _EtaSample:
+    progress: float
+    checked_at: float
+    running: bool
+    seconds: float = 0.0
+    advanced: float = 0.0
+    seconds_per_percent: float | None = None
+
+
+def eta_unit_key(unit: UnitView) -> str:
+    """Identify a work unit on its own resource, including a reassignment."""
+    return f"{unit.slot}:{unit.id}:{unit.assign_time}:{unit.prcg}"
+
+
+class WorkUnitEtaTracker:
+    """Fallback ETA for clients that report progress but no time remaining."""
+
+    def __init__(self) -> None:
+        self._samples: dict[str, _EtaSample] = {}
+
+    def suspend(self) -> None:
+        """Do not count any offline time towards the next progress sample."""
+        for sample in self._samples.values():
+            sample.running = False
+            sample.seconds = sample.advanced = 0.0
+
+    def update(self, view: MachineView, now: float) -> MachineView:
+        """Use monotonic time and progress from each individual CPU/GPU unit."""
+        current = set()
+        for unit in view.units:
+            if (
+                not unit.id
+                or unit.raw.get("state") not in ("CORE", "RUN", "DOWNLOAD")
+                or not math.isfinite(unit.progress)
+                or not 0 <= unit.progress < 100
+            ):
+                continue
+            key = eta_unit_key(unit)
+            current.add(key)
+            running = (
+                unit.state in ("RUN", "FINISH")
+                and not unit.pause_reason
+                and not (view.groups.get(unit.group, {}).get("config") or {}).get("paused")
+            )
+            sample = self._samples.get(key)
+            if sample is None or now < sample.checked_at:
+                sample = self._samples[key] = _EtaSample(unit.progress, now, running)
+            elif unit.progress < sample.progress:
+                # Resume can roll back to a checkpoint. Keep this WU's pace,
+                # but discard the incomplete interval and use the new progress.
+                sample = self._samples[key] = _EtaSample(
+                    unit.progress, now, running, seconds_per_percent=sample.seconds_per_percent
+                )
+            elapsed = now - sample.checked_at
+            delta = unit.progress - sample.progress
+            if running and sample.running and elapsed <= ETA_MAX_SAMPLE_GAP_S:
+                sample.seconds += elapsed
+                sample.advanced += delta
+                if (
+                    delta > 0 and sample.seconds >= ETA_MIN_SAMPLE_S
+                    and sample.advanced >= ETA_MIN_ADVANCE_PCT
+                ):
+                    pace = sample.seconds / sample.advanced
+                    # Smooth noisy frame boundaries without mixing different WUs.
+                    previous = sample.seconds_per_percent
+                    sample.seconds_per_percent = pace if previous is None else (pace + previous) / 2
+                    sample.seconds = sample.advanced = 0.0
+            else:
+                sample.seconds = sample.advanced = 0.0
+            sample.progress, sample.checked_at, sample.running = unit.progress, now, running
+            if unit.eta_seconds and running:
+                # A positive ETA from this same unit takes precedence.
+                sample.seconds_per_percent = unit.eta_seconds / (100 - unit.progress)
+            elif unit.eta_seconds is None and sample.seconds_per_percent is not None:
+                remaining = (100 - unit.progress) * sample.seconds_per_percent
+                unit.eta_seconds = max(1, math.ceil(remaining - 1e-9))
+                unit.eta_source = "estimated"
+        # A completed or replaced work unit must never lend its rate to a new one.
+        self._samples = {key: value for key, value in self._samples.items() if key in current}
+        return view
 
 
 def machine_status(state: dict[str, Any], units: list[UnitView]) -> str:

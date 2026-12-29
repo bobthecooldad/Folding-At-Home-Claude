@@ -133,6 +133,7 @@ def test_units_and_rates():
     assert remaining_seconds(50, 3600, True, None) == 3600
     assert remaining_seconds(50, None, False, (3600, 50)) == 3600
     assert remaining_seconds(75, None, False, (3600, 50)) == 1800
+    assert remaining_seconds(40, None, False, (3600, 50)) == 4320
     assert remaining_seconds(50, None, False, None) == 3 * 3600
 
 
@@ -277,3 +278,59 @@ def test_finishes_in_the_cheapest_single_block():
     later = [_slot(0, 1, 5), _slot(1, 3, 20), _slot(3, 4, 4), _slot(4, 12, 20)]
     assert decide(NOW, 5, [_job(1, 10)], later, _cfg()).command == "pause"
     assert decide(NOW, 5, [_job(1, 10)], later, _cfg(), running=True).command == "finish"
+
+
+def test_smart_prefers_contiguous_before_timeout():
+    # The two 1p slots are separated by over-cap peaks; there is a full
+    # hour at 4p before the bonus timeout, so avoid the stop/restart.
+    rates = [40, 1, 40, 1, 40, 4, 4]
+    slots = [_slot(i / 2, (i + 1) / 2, p) for i, p in enumerate(rates)]
+    d = decide(NOW, 40, [_job(1, 3.5, 4)], slots, _cfg(margin_s=0))
+    assert d.command == "pause" and d.planned == NOW + 2.5 * H
+
+
+def test_smart_splits_when_required_for_bonus_timeout():
+    # No affordable continuous hour until after the timeout. Use the
+    # two interrupted half-hours to retain the bonus, rather than wait.
+    rates = [40, 20, 40, 20, 20, 20]
+    slots = [_slot(i / 2, (i + 1) / 2, p) for i, p in enumerate(rates)]
+    cfg = _cfg(margin_s=0)
+    job = _job(1, 2, 3)
+    d = decide(NOW, 40, [job], slots, cfg)
+    assert d.command == "pause" and d.planned == NOW + 0.5 * H
+    assert decide(NOW + 0.5 * H, 20, [job], slots, cfg).command == "finish"
+    remaining = _job(0.5, 2, 3)
+    d = decide(NOW + H, 40, [remaining], slots, cfg, running=True)
+    assert d.command == "pause" and d.planned == NOW + 1.5 * H
+
+
+def test_earlier_negative_time_shortens_contiguous_paid_block():
+    rates = [40, -1, 40, 5, 40]
+    slots = [_slot(i / 2, (i + 1) / 2, p) for i, p in enumerate(rates)]
+    d = decide(NOW, 40, [_job(1, 2.5, 2.5)], slots, _cfg(margin_s=0))
+    assert d.command == "pause" and d.planned == NOW + 1.5 * H
+
+
+async def test_missing_gpu_eta_reaches_sensor_and_price_jobs(hass: HomeAssistant, cloud: MockCloud):
+    from unittest.mock import patch
+
+    rig = next(iter(cloud.machines.values()))
+    gpu = rig.state["units"][1]
+    gpu.pop("eta")
+    gpu["wu_progress"] = 0.2
+    with patch("custom_components.foldingathome.coordinator.monotonic", return_value=0):
+        entry = await _login(hass)
+        await _wait(lambda: rig.sessions)
+        coord = entry.runtime_data
+        await _wait(lambda: rig.id in coord.data)
+        progress = _eid(hass, "sensor", f"{rig.id}_slot_|gpu:gpu:01:00:00_progress")
+        eta = _eid(hass, "sensor", f"{rig.id}_slot_|gpu:gpu:01:00:00_eta")
+        assert hass.states.get(progress).attributes["eta_seconds"] is None
+        assert hass.states.get(eta).state == "unknown"
+
+    with patch("custom_components.foldingathome.coordinator.monotonic", return_value=60):
+        await rig.broadcast(["units", 1, "wu_progress", 0.3])
+        await _wait(lambda: hass.states.get(progress).attributes["eta_seconds"] == 420)
+        assert hass.states.get(eta).attributes["eta_source"] == "estimated"
+        jobs = coord._price_jobs(coord.data[rig.id], rig.id)
+        assert [job.remaining_s for job in jobs] == [4800, 420]

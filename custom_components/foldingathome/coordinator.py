@@ -76,7 +76,7 @@ from .const import (
     STATUS_WAITING,
     STORAGE_VERSION,
 )
-from .model import MachineView, build_machine, parse_time
+from .model import MachineView, WorkUnitEtaTracker, build_machine, eta_unit_key, parse_time
 from .price import (
     Job,
     PriceController,
@@ -120,6 +120,7 @@ class MachineContext:
     def __init__(self, machine: FahMachine, tracker: ProjectTracker) -> None:
         self.machine = machine
         self.tracker = tracker
+        self.eta_tracker = WorkUnitEtaTracker()
         self.solar_logic: SolarLogic | None = None
         self.solar_unsubs: list[CALLBACK_TYPE] = []
         self.solar_last_action: str | None = None
@@ -263,9 +264,11 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         for mid, ctx in self.contexts.items():
             if ctx.machine.connected and ctx.machine.state:
                 try:
-                    out[mid] = build_machine(ctx.machine.state)
+                    out[mid] = self._build_view(ctx)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("Failed to parse state of %s", ctx.machine.name)
+            else:
+                ctx.eta_tracker.suspend()
         return out
 
     # ------------------------------------------------------------ machines
@@ -1067,22 +1070,49 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             return None
         return price_pence(state.state, state.attributes.get("unit_of_measurement"))
 
-    def _price_jobs(self, view: MachineView) -> list[Job]:
-        """Unfinished units, remembering each ETA while it is still running."""
+    def _build_view(self, ctx: MachineContext) -> MachineView:
+        """One ETA estimate per work unit, shared by sensors and price control."""
+        view = build_machine(ctx.machine.state)
+        if ctx.machine.connected:
+            ctx.eta_tracker.update(view, monotonic())
+        else:
+            ctx.eta_tracker.suspend()
+        seen: dict[str, list[float]] = self._stored.setdefault(ETA_STORE_KEY, {})
+        for unit in view.units:
+            if unit.raw.get("state") not in UNFINISHED_STATES or unit.progress >= 100 or not unit.id:
+                continue
+            key = f"{ctx.machine.id}:{eta_unit_key(unit)}"
+            running = unit.state in ("RUN", "FINISH") and not (
+                (view.groups.get(unit.group, {}).get("config") or {}).get("paused")
+                or unit.pause_reason
+            )
+            if running and unit.eta_seconds and ctx.machine.connected:
+                # Save only for a new unit: a delayed save restarts on every call.
+                if seen.pop(key, None) is None:
+                    self._save_later()
+                seen[key] = [unit.eta_seconds, unit.progress]
+                while len(seen) > 100:
+                    seen.pop(next(iter(seen)))
+            elif unit.eta_seconds is None and (last := seen.get(key)):
+                # Retain the individual unit's last estimate after HA restarts.
+                unit.eta_seconds = max(1, round(
+                    remaining_seconds(unit.progress, None, False, tuple(last))
+                ))
+                unit.eta_source = "cached"
+        return view
+
+    def _price_jobs(self, view: MachineView, machine_id: str) -> list[Job]:
+        """Unfinished units, using each unit's independent ETA."""
         seen: dict[str, list[float]] = self._stored.setdefault(ETA_STORE_KEY, {})
         jobs = []
         for unit in view.units:
             if unit.raw.get("state") not in UNFINISHED_STATES or unit.progress >= 100:
                 continue
-            running = unit.state in ("RUN", "FINISH")
-            if running and unit.eta_seconds:
-                # Save only for a new unit: a delayed save restarts on every call
-                if seen.pop(unit.id, None) is None:
-                    self._save_later()
-                seen[unit.id] = [unit.eta_seconds, unit.progress]
-                while len(seen) > 100:
-                    seen.pop(next(iter(seen)))
-            last = seen.get(unit.id)
+            running = unit.state in ("RUN", "FINISH") and not (
+                (view.groups.get(unit.group, {}).get("config") or {}).get("paused")
+                or unit.pause_reason
+            )
+            last = seen.get(f"{machine_id}:{eta_unit_key(unit)}") if unit.id else None
             jobs.append(
                 Job(
                     remaining_seconds(
@@ -1103,14 +1133,15 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
         if ctx is None or ctx.price is None:
             return
         controller = ctx.price
-        if not ctx.machine.ready or not ctx.machine.state:
+        if not ctx.machine.connected or not ctx.machine.state:
+            ctx.eta_tracker.suspend()
             controller.command = None  # decide afresh when it comes back
             return
         opts = self.machine_options(machine_id)
         price = self._read_price(opts)
         if price is None and controller.command is None:
             return  # sensor not loaded yet: leave the machine alone
-        view = build_machine(ctx.machine.state)
+        view = self._build_view(ctx)
         slots = []
         for entity_id in opts.get(CONF_PRICE_FORECAST) or []:
             if state := self.hass.states.get(entity_id):
@@ -1130,7 +1161,7 @@ class FahAccountCoordinator(DataUpdateCoordinator[dict[str, MachineView]]):
             decide(
                 dt.datetime.now(dt.UTC),
                 price,
-                self._price_jobs(view),
+                self._price_jobs(view, machine_id),
                 slots,
                 settings,
                 running=controller.command == STATE_FINISH,
